@@ -50,6 +50,24 @@ def format_size_human(size_bytes: int) -> str:
         i += 1
     return f"{val:.2f} {units[i]}"
 
+
+def file_category(mime_type: str, file_name: str) -> str:
+    mime = (mime_type or "").lower()
+    extension = os.path.splitext(file_name or "")[1].lower()
+    if mime.startswith("video/"):
+        return "Video"
+    if mime.startswith("audio/"):
+        return "Audio"
+    if mime.startswith("image/"):
+        return "Image"
+    if mime in {"application/pdf"} or extension in {
+        ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx",
+        ".txt", ".csv", ".md", ".rtf", ".odt", ".ods",
+    }:
+        return "Document"
+    return "Other"
+
+
 def folder_from_caption(caption: str) -> str:
     match = re.search(
         r"(?:^|[\n|])\s*(?:folder|path)\s*:\s*`?([^`\n|]+)",
@@ -119,6 +137,7 @@ def channel_message_file(message: Message) -> dict | None:
         "name": os.path.basename(file_name),
         "size": int(getattr(media, "file_size", 0) or 0),
         "mime_type": mime_type,
+        "file_unique_id": getattr(media, "file_unique_id", None),
         "folder": folder_from_caption(caption),
         "caption": caption,
         "created_at": created_at,
@@ -139,6 +158,8 @@ def init_db():
                 share_token TEXT,
                 caption TEXT,
                 channel_id INTEGER,
+                file_unique_id TEXT,
+                telegram_deleted INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -161,6 +182,12 @@ def init_db():
             c.execute("ALTER TABLE files ADD COLUMN caption TEXT")
         if "channel_id" not in file_columns:
             c.execute("ALTER TABLE files ADD COLUMN channel_id INTEGER")
+        if "file_unique_id" not in file_columns:
+            c.execute("ALTER TABLE files ADD COLUMN file_unique_id TEXT")
+        if "telegram_deleted" not in file_columns:
+            c.execute(
+                "ALTER TABLE files ADD COLUMN telegram_deleted INTEGER NOT NULL DEFAULT 0"
+            )
         c.execute("UPDATE files SET share_token = NULL WHERE channel_id IS NULL")
 
         folder_columns = table_columns(c, "folders")
@@ -189,6 +216,10 @@ def init_db():
         c.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_files_channel_message "
             "ON files (channel_id, message_id)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_files_channel_fingerprint "
+            "ON files (channel_id, file_unique_id, telegram_deleted)"
         )
 
         c.execute(
@@ -398,6 +429,29 @@ bot = Client(
     in_memory=True,
     max_concurrent_transmissions=10
 )
+
+
+@bot.on_deleted_messages()
+async def mark_deleted_channel_files(_client: Client, messages: list[Message]):
+    deleted_messages = [
+        (CHANNEL_ID, int(message.id))
+        for message in messages
+        if getattr(getattr(message, "chat", None), "id", None) == CHANNEL_ID
+    ]
+    if not deleted_messages:
+        return
+
+    conn = connect_db()
+    try:
+        conn.cursor().executemany(
+            "UPDATE files SET telegram_deleted = 1 "
+            "WHERE channel_id = ? AND message_id = ?",
+            deleted_messages,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
 
 def get_chunk_base_dir():
     # Prefer /dev/shm (RAM disk) for zero-latency I/O if available with at least 2GB free
@@ -1259,14 +1313,15 @@ async def execute_channel_clone(session: CloneSession, user: dict):
                             """
                             INSERT INTO files
                                 (message_id, name, size, mime_type, folder, share_token,
-                                 user_id, caption, channel_id, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 user_id, caption, channel_id, created_at, file_unique_id)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(channel_id, message_id) DO NOTHING
                             """,
                             (
                                 chan_msg.id, file_name, file_size, mime_type, target_folder,
                                 share_token, user["user_id"], chan_msg.caption or "",
                                 CHANNEL_ID, chan_msg.date.isoformat(),
+                                (channel_message_file(chan_msg) or {}).get("file_unique_id"),
                             )
                         )
                         conn.commit()
@@ -2181,13 +2236,14 @@ async def process_single_job(job: dict):
         """
         INSERT INTO files
             (message_id, name, size, mime_type, folder, share_token, user_id,
-             caption, channel_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             caption, channel_id, created_at, file_unique_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(channel_id, message_id) DO NOTHING
         """,
         (
             chan_msg.id, file_name, file_size, mime_type, target_folder, share_token,
             u["user_id"], chan_msg.caption or "", CHANNEL_ID, chan_msg.date.isoformat(),
+            (channel_message_file(chan_msg) or {}).get("file_unique_id"),
         )
     )
     conn.commit()
@@ -2296,14 +2352,15 @@ async def process_batch_job(job: dict):
                     """
                     INSERT INTO files
                         (message_id, name, size, mime_type, folder, share_token, user_id,
-                         caption, channel_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         caption, channel_id, created_at, file_unique_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(channel_id, message_id) DO NOTHING
                     """,
                     (
                         chan_msg.id, file_name, file_size, mime_type, item_folder,
                         share_token, u["user_id"], chan_msg.caption or "", CHANNEL_ID,
                         chan_msg.date.isoformat(),
+                        (channel_message_file(chan_msg) or {}).get("file_unique_id"),
                     )
                 )
                 conn.commit()
@@ -2384,6 +2441,7 @@ sync_state = {
     "imported": 0,
     "skipped": 0,
     "failed": 0,
+    "missing": 0,
     "current_message_id": None,
     "error": None,
 }
@@ -2396,10 +2454,13 @@ async def synchronize_channel_history():
         "imported": 0,
         "skipped": 0,
         "failed": 0,
+        "missing": 0,
         "current_message_id": None,
         "error": None,
     })
     offset_id = 0
+    seen_message_ids = set()
+    history_scan_complete = False
     try:
         while True:
             page = [
@@ -2411,6 +2472,7 @@ async def synchronize_channel_history():
                 )
             ]
             if not page:
+                history_scan_complete = True
                 break
 
             oldest_id = min(int(message.id) for message in page)
@@ -2435,13 +2497,14 @@ async def synchronize_channel_history():
                     if metadata is None:
                         page_skipped += 1
                         continue
+                    seen_message_ids.add(metadata["message_id"])
                     try:
                         cursor.execute(
                             """
                             INSERT INTO files
                                 (message_id, name, size, mime_type, folder, caption,
-                                 channel_id, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+                                 channel_id, created_at, file_unique_id, telegram_deleted)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, 0)
                             ON CONFLICT(channel_id, message_id) DO NOTHING
                             """,
                             (
@@ -2453,12 +2516,26 @@ async def synchronize_channel_history():
                                 metadata["caption"],
                                 CHANNEL_ID,
                                 metadata["created_at"],
+                                metadata["file_unique_id"],
                             ),
                         )
                         if cursor.rowcount:
                             page_imported += 1
                         else:
                             page_skipped += 1
+                        cursor.execute(
+                            """
+                            UPDATE files
+                            SET file_unique_id = COALESCE(?, file_unique_id),
+                                telegram_deleted = 0
+                            WHERE channel_id = ? AND message_id = ?
+                            """,
+                            (
+                                metadata["file_unique_id"],
+                                CHANNEL_ID,
+                                metadata["message_id"],
+                            ),
+                        )
                     except Exception as exc:
                         page_failed += 1
                         print(
@@ -2472,11 +2549,45 @@ async def synchronize_channel_history():
             sync_state["imported"] += page_imported
             sync_state["skipped"] += page_skipped
             sync_state["failed"] += page_failed
-            if oldest_id <= offset_id or len(page) < SYNC_PAGE_SIZE:
+            if len(page) < SYNC_PAGE_SIZE:
+                history_scan_complete = True
+                break
+            if offset_id and oldest_id >= offset_id:
+                sync_state["status"] = "failed"
+                sync_state["error"] = (
+                    "Channel history pagination stopped advancing; "
+                    "missing files were not reconciled."
+                )
                 break
             offset_id = oldest_id
 
-        sync_state["status"] = "completed"
+        if history_scan_complete and sync_state["failed"] == 0:
+            conn = connect_db()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT message_id FROM files WHERE channel_id = ?",
+                    (CHANNEL_ID,),
+                )
+                missing_count = 0
+                for (message_id,) in cursor.fetchall():
+                    if int(message_id) not in seen_message_ids:
+                        cursor.execute(
+                            """
+                            UPDATE files SET telegram_deleted = 1
+                            WHERE channel_id = ? AND message_id = ?
+                                AND telegram_deleted = 0
+                            """,
+                            (CHANNEL_ID, message_id),
+                        )
+                        missing_count += max(cursor.rowcount, 0)
+                conn.commit()
+                sync_state["missing"] = missing_count
+            finally:
+                conn.close()
+
+        if sync_state["status"] != "failed":
+            sync_state["status"] = "completed"
     except Exception as exc:
         sync_state["status"] = "failed"
         sync_state["error"] = "Unable to read or save channel history."
@@ -2499,6 +2610,7 @@ async def start_channel_sync(x_auth: str = Header("")):
             "imported": 0,
             "skipped": 0,
             "failed": 0,
+            "missing": 0,
             "current_message_id": None,
             "error": None,
         })
@@ -2514,19 +2626,24 @@ async def get_channel_sync_status(x_auth: str = Header("")):
 async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = Header("")):
     conn = connect_db()
     c = conn.cursor()
-    
+    file_query = """
+        SELECT f.*,
+            (SELECT COUNT(*) FROM files dup
+             WHERE dup.channel_id = f.channel_id
+                 AND dup.file_unique_id = f.file_unique_id
+                 AND dup.telegram_deleted = 0) AS duplicate_count
+        FROM files f
+        WHERE f.channel_id = ?
+    """
     if all_files or folder in ("all", "*"):
-        c.execute(
-            "SELECT * FROM files WHERE channel_id = ? ORDER BY id DESC",
-            (CHANNEL_ID,),
-        )
+        c.execute(file_query + " ORDER BY f.id DESC", (CHANNEL_ID,))
     else:
         c.execute(
-            "SELECT * FROM files WHERE channel_id = ? AND folder = ? ORDER BY id DESC",
+            file_query + " AND f.folder = ? ORDER BY f.id DESC",
             (CHANNEL_ID, folder),
         )
     rows = [dict(r) for r in c.fetchall()]
-    
+
     c.execute("""
         SELECT DISTINCT folder FROM (
             SELECT folder FROM files WHERE channel_id = ?
@@ -2548,11 +2665,45 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
                 subfolders.add(norm_folder + first_part)
 
     c.execute(
-        "SELECT COUNT(*) as total_files, COALESCE(SUM(size), 0) as total_size "
-        "FROM files WHERE channel_id = ?",
+        "SELECT folder, name, size, mime_type, file_unique_id "
+        "FROM files WHERE channel_id = ? AND telegram_deleted = 0",
         (CHANNEL_ID,),
     )
-    stats = dict(c.fetchone())
+    category_stats = {}
+    folder_stats = {}
+    fingerprint_counts = {}
+    total_files = 0
+    total_size = 0
+    for metadata in c.fetchall():
+        file_data = dict(metadata)
+        size = int(file_data["size"] or 0)
+        total_files += 1
+        total_size += size
+        category = file_category(file_data["mime_type"], file_data["name"])
+        category_stats.setdefault(category, {"category": category, "count": 0, "size": 0})
+        category_stats[category]["count"] += 1
+        category_stats[category]["size"] += size
+        path = file_data["folder"] or "/"
+        folder_stats.setdefault(path, {"path": path, "count": 0, "size": 0})
+        folder_stats[path]["count"] += 1
+        folder_stats[path]["size"] += size
+        fingerprint = file_data["file_unique_id"]
+        if fingerprint:
+            fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
+
+    c.execute(
+        "SELECT COUNT(*) AS missing_files FROM files "
+        "WHERE channel_id = ? AND telegram_deleted = 1",
+        (CHANNEL_ID,),
+    )
+    missing_files = int(c.fetchone()["missing_files"])
+    duplicate_files = sum(count - 1 for count in fingerprint_counts.values() if count > 1)
+    stats = {
+        "total_files": total_files,
+        "total_size": total_size,
+        "missing_files": missing_files,
+        "duplicate_files": duplicate_files,
+    }
     conn.close()
 
     sorted_subfolders = sorted(list(subfolders))
@@ -2569,6 +2720,10 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
         "subfolders": sorted_subfolders,
         "subfolders_meta": subfolders_meta,
         "stats": stats,
+        "category_stats": sorted(category_stats.values(), key=lambda item: item["category"]),
+        "folder_stats": sorted(
+            folder_stats.values(), key=lambda item: (-item["size"], item["path"])
+        ),
         "base_path": folder,
         "folder_name": folder.split("/")[-1] if folder != "/" else "My Drive"
     }
@@ -2788,13 +2943,14 @@ async def upload_file(
         """
         INSERT INTO files
             (message_id, name, size, mime_type, folder, share_token, caption,
-             channel_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             channel_id, created_at, file_unique_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(channel_id, message_id) DO NOTHING
         """,
         (
             msg.id, file.filename, file_size, mime_type, folder, share_token,
             msg.caption or "", CHANNEL_ID, msg.date.isoformat(),
+            (channel_message_file(msg) or {}).get("file_unique_id"),
         )
     )
     conn.commit()
@@ -2902,13 +3058,14 @@ async def upload_chunk(
             """
             INSERT INTO files
                 (message_id, name, size, mime_type, folder, share_token, caption,
-                 channel_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 channel_id, created_at, file_unique_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(channel_id, message_id) DO NOTHING
             """,
             (
                 msg.id, clean_name, actual_file_size, mime_type, folder, share_token,
                 msg.caption or "", CHANNEL_ID, msg.date.isoformat(),
+                (channel_message_file(msg) or {}).get("file_unique_id"),
             )
         )
         conn.commit()
@@ -2950,7 +3107,8 @@ async def delete_file(file_id: int, x_auth: str = Header("")):
     conn = connect_db()
     c = conn.cursor()
     c.execute(
-        "SELECT message_id FROM files WHERE id = ? AND channel_id = ?",
+        "SELECT message_id, telegram_deleted FROM files "
+        "WHERE id = ? AND channel_id = ?",
         (file_id, CHANNEL_ID),
     )
     row = c.fetchone()
@@ -2959,16 +3117,15 @@ async def delete_file(file_id: int, x_auth: str = Header("")):
         raise HTTPException(status_code=404, detail="File not found")
     
     try:
-        await bot.delete_messages(CHANNEL_ID, row[0])
-    except Exception:
-        pass
-
-    c.execute(
-        "DELETE FROM files WHERE id = ? AND channel_id = ?",
-        (file_id, CHANNEL_ID),
-    )
-    conn.commit()
-    conn.close()
+        if not row["telegram_deleted"]:
+            await bot.delete_messages(CHANNEL_ID, row["message_id"])
+        c.execute(
+            "DELETE FROM files WHERE id = ? AND channel_id = ?",
+            (file_id, CHANNEL_ID),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return {"status": "deleted"}
 
 @app.post("/api/files/batch-delete")

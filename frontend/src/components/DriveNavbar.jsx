@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Key, Search, X } from 'lucide-react';
 import { getAdminKey, setAdminKey } from '../utils';
 
-export default function DriveNavbar({ searchQuery, setSearchQuery }) {
+export default function DriveNavbar({ searchQuery, setSearchQuery, missingCount = 0 }) {
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [adminPassword, setAdminPassword] = useState(getAdminKey());
   const [hasAuth, setHasAuth] = useState(!!getAdminKey());
@@ -22,6 +22,14 @@ export default function DriveNavbar({ searchQuery, setSearchQuery }) {
             DarzDrive
             <span className="ml-2 hidden text-[10px] font-semibold uppercase tracking-wider text-slate-400 sm:inline">Personal Cloud Drive</span>
           </a>
+          {missingCount > 0 && (
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-full bg-rose-500"
+              role="img"
+              aria-label={`${missingCount} files are missing from Telegram`}
+              title={`${missingCount} files are missing from Telegram`}
+            />
+          )}
           <div className="relative mx-auto w-full max-w-xl">
             <Search className="absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
