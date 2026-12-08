@@ -8,6 +8,44 @@
   }
 }
 
+html[data-theme="light"] body {
+  background: #f3f6fb;
+  color: #172033;
+}
+
+html[data-theme="light"] header {
+  background: rgb(255 255 255 / 92%);
+  border-color: rgb(15 23 42 / 10%);
+}
+
+html[data-theme="light"] .min-h-screen {
+  background-color: #f3f6fb !important;
+  color: #172033;
+}
+
+html[data-theme="light"] [class*="bg-slate-900"] {
+  background-color: #fff !important;
+}
+
+html[data-theme="light"] [class*="text-white"],
+html[data-theme="light"] [class*="text-slate-100"],
+html[data-theme="light"] [class*="text-slate-200"] {
+  color: #172033 !important;
+}
+
+html[data-theme="light"] [class*="text-slate-300"] {
+  color: #475569 !important;
+}
+
+html[data-theme="light"] [class*="text-slate-400"],
+html[data-theme="light"] [class*="text-slate-500"] {
+  color: #64748b !important;
+}
+
+html[data-theme="light"] [class*="border-white"] {
+  border-color: rgb(15 23 42 / 10%) !important;
+}
+
 /* Custom Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;

@@ -5,3 +5,4 @@ python-dotenv>=1.0.1
 Kurigram>=2.2.0
 TgCrypto>=1.2.5
 turso_serverless
+cryptography>=42.0.0

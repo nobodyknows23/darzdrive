@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import DrivePage from './components/DrivePage';
+import CloudDashboard from './components/CloudDashboard';
 import PreviewPage from './components/PreviewPage';
 
 export default function App() {
@@ -35,6 +35,6 @@ export default function App() {
   }
 
   return (
-    <DrivePage searchQuery={searchQuery} setSearchQuery={setSearchQuery} />
+    <CloudDashboard searchQuery={searchQuery} setSearchQuery={setSearchQuery} />
   );
 }

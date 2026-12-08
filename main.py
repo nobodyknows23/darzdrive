@@ -6,16 +6,26 @@ import shutil
 import tempfile
 import mimetypes
 import asyncio
+import hashlib
+import hmac
+import json
 import urllib.parse
 from typing import Optional
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form, Request, HTTPException, Header, Response
-from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse, FileResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, LinkPreviewOptions, CallbackQuery
 from pyrogram.errors import FloodWait
 from dotenv import load_dotenv
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from database import connect_db, startup_database_error, table_columns
 
 load_dotenv()
@@ -25,10 +35,28 @@ API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 ADMIN_PASS = os.getenv("ADMIN_PASS", "")
+VAULT_SECRET = os.getenv("VAULT_SECRET", "")
+VAULT_COOKIE_SECURE = os.getenv("VAULT_COOKIE_SECURE", "true").lower() != "false"
 PORT = int(os.getenv("PORT", "3005"))
 BASE_URL = os.getenv("BASE_URL", "").rstrip("/")
 ALLOWED_TELEGRAM_USERS = os.getenv("ALLOWED_TELEGRAM_USERS", "").strip()
 allowed_user_list = [u.strip().lower() for u in ALLOWED_TELEGRAM_USERS.split(",") if u.strip()]
+if VAULT_SECRET and len(VAULT_SECRET.encode("utf-8")) < 32:
+    raise RuntimeError("VAULT_SECRET must be at least 32 bytes when Private Vault is enabled.")
+VAULT_KEY = (
+    hashlib.scrypt(
+        VAULT_SECRET.encode("utf-8"),
+        salt=b"darzdrive-private-vault-v1",
+        n=2**14,
+        r=8,
+        p=1,
+        dklen=32,
+    )
+    if VAULT_SECRET
+    else None
+)
+vault_sessions: dict[str, float] = {}
+vault_unlock_attempts: dict[str, list[float]] = {}
 
 def is_telegram_user_allowed(user) -> bool:
     if not allowed_user_list:
@@ -38,6 +66,11 @@ def is_telegram_user_allowed(user) -> bool:
     user_id = str(user.id)
     username = (user.username or "").lower()
     return user_id in allowed_user_list or username in allowed_user_list
+
+
+def vault_key_check(key: bytes) -> str:
+    return hmac.new(key, b"darzdrive-vault-key-check-v1", hashlib.sha256).hexdigest()
+
 
 def format_size_human(size_bytes: int) -> str:
     if not size_bytes or size_bytes <= 0:
@@ -82,6 +115,19 @@ def folder_from_caption(caption: str) -> str:
         if part.strip() and part.strip() not in {".", ".."}
     ]
     return "/" + "/".join(parts) if parts else "/"
+
+
+def normalize_folder_path(path: str) -> str:
+    if not isinstance(path, str) or len(path) > 500:
+        raise HTTPException(status_code=400, detail="Invalid folder path.")
+    parts = path.replace("\\", "/").split("/")
+    if any(part.strip() in {".", ".."} for part in parts):
+        raise HTTPException(status_code=400, detail="Folder path cannot contain dot segments.")
+    clean_parts = [part.strip() for part in parts if part.strip()]
+    if any(any(ord(character) < 32 for character in part) for part in clean_parts):
+        raise HTTPException(status_code=400, detail="Folder path contains invalid characters.")
+    return "/" + "/".join(clean_parts) if clean_parts else "/"
+
 
 def channel_message_file(message: Message) -> dict | None:
     media_types = (
@@ -138,6 +184,7 @@ def channel_message_file(message: Message) -> dict | None:
         "size": int(getattr(media, "file_size", 0) or 0),
         "mime_type": mime_type,
         "file_unique_id": getattr(media, "file_unique_id", None),
+        "duration": getattr(media, "duration", None),
         "folder": folder_from_caption(caption),
         "caption": caption,
         "created_at": created_at,
@@ -160,6 +207,9 @@ def init_db():
                 channel_id INTEGER,
                 file_unique_id TEXT,
                 telegram_deleted INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                folder_override INTEGER NOT NULL DEFAULT 0,
+                duration REAL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -188,6 +238,12 @@ def init_db():
             c.execute(
                 "ALTER TABLE files ADD COLUMN telegram_deleted INTEGER NOT NULL DEFAULT 0"
             )
+        if "is_favorite" not in file_columns:
+            c.execute("ALTER TABLE files ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0")
+        if "folder_override" not in file_columns:
+            c.execute("ALTER TABLE files ADD COLUMN folder_override INTEGER NOT NULL DEFAULT 0")
+        if "duration" not in file_columns:
+            c.execute("ALTER TABLE files ADD COLUMN duration REAL")
         c.execute("UPDATE files SET share_token = NULL WHERE channel_id IS NULL")
 
         folder_columns = table_columns(c, "folders")
@@ -213,6 +269,66 @@ def init_db():
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS channel_sync_state (
+                channel_id INTEGER PRIMARY KEY,
+                last_message_id INTEGER NOT NULL DEFAULT 0,
+                last_success_at TIMESTAMP,
+                last_error TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS vault_items (
+                vault_id TEXT PRIMARY KEY,
+                channel_id INTEGER NOT NULL,
+                message_ref TEXT NOT NULL,
+                encrypted_metadata BLOB NOT NULL,
+                UNIQUE (channel_id, message_ref)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS vault_config (
+                channel_id INTEGER PRIMARY KEY,
+                key_check TEXT NOT NULL
+            )
+        """)
+        c.execute(
+            "SELECT key_check FROM vault_config WHERE channel_id = ?",
+            (CHANNEL_ID,),
+        )
+        vault_config = c.fetchone()
+        c.execute("SELECT COUNT(*) FROM vault_items WHERE channel_id = ?", (CHANNEL_ID,))
+        vault_item_count = int(c.fetchone()[0])
+        if vault_config:
+            if VAULT_KEY is None or not secrets.compare_digest(
+                vault_config["key_check"], vault_key_check(VAULT_KEY)
+            ):
+                raise RuntimeError(
+                    "VAULT_SECRET is missing or does not match the key used for existing vault data."
+                )
+        elif vault_item_count:
+            if VAULT_KEY is None:
+                raise RuntimeError(
+                    "VAULT_SECRET is required to preserve existing Private Vault data."
+                )
+            c.execute(
+                "SELECT encrypted_metadata FROM vault_items WHERE channel_id = ?",
+                (CHANNEL_ID,),
+            )
+            try:
+                for (encrypted_metadata,) in c.fetchall():
+                    nonce, ciphertext = bytes(encrypted_metadata)[:12], bytes(encrypted_metadata)[12:]
+                    AESGCM(VAULT_KEY).decrypt(
+                        nonce, ciphertext, str(CHANNEL_ID).encode("ascii")
+                    )
+            except Exception:
+                raise RuntimeError(
+                    "VAULT_SECRET cannot decrypt existing vault data; refusing to start."
+                ) from None
+            c.execute(
+                "INSERT INTO vault_config (channel_id, key_check) VALUES (?, ?)",
+                (CHANNEL_ID, vault_key_check(VAULT_KEY)),
+            )
         c.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_files_channel_message "
             "ON files (channel_id, message_id)"
@@ -220,6 +336,18 @@ def init_db():
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_files_channel_fingerprint "
             "ON files (channel_id, file_unique_id, telegram_deleted)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_files_channel_created "
+            "ON files (channel_id, created_at DESC)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_files_channel_folder "
+            "ON files (channel_id, folder)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_files_channel_favorite "
+            "ON files (channel_id, is_favorite, created_at DESC)"
         )
 
         c.execute(
@@ -441,16 +569,37 @@ async def mark_deleted_channel_files(_client: Client, messages: list[Message]):
     if not deleted_messages:
         return
 
-    conn = connect_db()
+    conn = None
     try:
+        conn = connect_db()
         conn.cursor().executemany(
             "UPDATE files SET telegram_deleted = 1 "
             "WHERE channel_id = ? AND message_id = ?",
             deleted_messages,
         )
+        if VAULT_KEY is not None:
+            cursor = conn.cursor()
+            for channel_id, message_id in deleted_messages:
+                cursor.execute(
+                    "SELECT vault_id, encrypted_metadata FROM vault_items "
+                    "WHERE channel_id = ? AND message_ref = ?",
+                    (channel_id, vault_message_ref(message_id)),
+                )
+                row = cursor.fetchone()
+                if row:
+                    metadata = decrypt_vault_metadata(row["encrypted_metadata"])
+                    metadata["telegram_deleted"] = True
+                    cursor.execute(
+                        "UPDATE vault_items SET encrypted_metadata = ? WHERE vault_id = ?",
+                        (encrypt_vault_metadata(metadata), row["vault_id"]),
+                    )
         conn.commit()
+    except Exception as exc:
+        print(f"[channel_sync] Deleted-message update failed: {sync_error_detail(exc)}")
+        record_channel_update_error(exc)
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 def get_chunk_base_dir():
@@ -521,17 +670,26 @@ async def media_queue_worker():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await bot.start()
-    try:
-        me = await bot.get_me()
-        print(f"Telegram MTProto Connected as @{me.username} (ID: {me.id})")
-    except Exception:
-        print("Telegram MTProto Connected (Subfolder Edition)")
+    print("Telegram MTProto client connected.")
     cleanup_task = asyncio.create_task(cleanup_stale_chunks())
     worker_task = asyncio.create_task(media_queue_worker())
-    yield
-    cleanup_task.cancel()
-    worker_task.cancel()
-    await bot.stop()
+    sync_task = (
+        asyncio.create_task(synchronize_channel_history())
+        if CHANNEL_ID
+        else None
+    )
+    try:
+        yield
+    finally:
+        tasks = [cleanup_task, worker_task]
+        if sync_task:
+            tasks.append(sync_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(
+            *tasks, return_exceptions=True
+        )
+        await bot.stop()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -612,7 +770,8 @@ async def serve_file_thumbnail(message_id: int, request: Request):
     conn = connect_db()
     c = conn.cursor()
     c.execute(
-        "SELECT id FROM files WHERE message_id = ? AND channel_id = ?",
+        "SELECT id FROM files WHERE message_id = ? AND channel_id = ? "
+        "AND telegram_deleted = 0",
         (message_id, CHANNEL_ID),
     )
     row = c.fetchone()
@@ -2432,8 +2591,342 @@ def verify_auth(password: str):
     if not secrets.compare_digest(password, ADMIN_PASS):
         raise HTTPException(status_code=401, detail="Invalid Admin Password")
 
+
+def encrypt_vault_metadata(metadata: dict) -> bytes:
+    if VAULT_KEY is None:
+        raise HTTPException(status_code=503, detail="Private Vault is not configured.")
+    nonce = secrets.token_bytes(12)
+    plaintext = json.dumps(metadata, separators=(",", ":"), default=str).encode("utf-8")
+    return nonce + AESGCM(VAULT_KEY).encrypt(
+        nonce, plaintext, str(CHANNEL_ID).encode("ascii")
+    )
+
+
+def vault_message_ref(message_id: int) -> str:
+    if VAULT_KEY is None:
+        raise HTTPException(status_code=503, detail="Private Vault is not configured.")
+    reference = f"{CHANNEL_ID}:{int(message_id)}".encode("ascii")
+    return hmac.new(VAULT_KEY, reference, hashlib.sha256).hexdigest()
+
+
+def decrypt_vault_metadata(ciphertext: bytes) -> dict:
+    if VAULT_KEY is None:
+        raise HTTPException(status_code=503, detail="Private Vault is not configured.")
+    try:
+        raw = bytes(ciphertext)
+        nonce, encrypted = raw[:12], raw[12:]
+        return json.loads(
+            AESGCM(VAULT_KEY).decrypt(
+                nonce, encrypted, str(CHANNEL_ID).encode("ascii")
+            ).decode("utf-8")
+        )
+    except Exception as exc:
+        print(f"[vault] Metadata decryption failed: {type(exc).__name__}")
+        raise HTTPException(
+            status_code=500,
+            detail="Vault metadata could not be decrypted. Check that VAULT_SECRET has not changed.",
+        ) from None
+
+
+def require_vault_session(request: Request) -> str:
+    token = request.cookies.get("darzdrive_vault")
+    expires_at = vault_sessions.get(token or "")
+    if not token or not expires_at or expires_at <= time.time():
+        if token:
+            vault_sessions.pop(token, None)
+        raise HTTPException(status_code=401, detail="Unlock the Private Vault to continue.")
+    vault_sessions[token] = time.time() + 12 * 60 * 60
+    return token
+
+
+@app.get("/api/vault/status")
+async def get_vault_status(request: Request):
+    token = request.cookies.get("darzdrive_vault", "")
+    expires_at = vault_sessions.get(token)
+    unlocked = bool(expires_at and expires_at > time.time())
+    if token and not unlocked:
+        vault_sessions.pop(token, None)
+    return JSONResponse(
+        {"configured": VAULT_KEY is not None, "unlocked": unlocked},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/vault/unlock")
+async def unlock_vault(request: Request):
+    if not VAULT_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Set VAULT_SECRET in the server environment to enable the Private Vault.",
+        )
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    attempts = [timestamp for timestamp in vault_unlock_attempts.get(client_ip, []) if now - timestamp < 60]
+    vault_unlock_attempts[client_ip] = attempts
+    if len(attempts) >= 5:
+        raise HTTPException(status_code=429, detail="Too many unlock attempts. Try again in a minute.")
+
+    payload = await request.json()
+    secret = payload.get("secret") if isinstance(payload, dict) else None
+    if not isinstance(secret, str) or not secrets.compare_digest(secret, VAULT_SECRET):
+        attempts.append(now)
+        vault_unlock_attempts[client_ip] = attempts
+        raise HTTPException(status_code=401, detail="The vault key is incorrect.")
+
+    vault_unlock_attempts.pop(client_ip, None)
+    token = secrets.token_urlsafe(32)
+    vault_sessions[token] = now + 12 * 60 * 60
+    response = JSONResponse(
+        {"status": "unlocked"},
+        headers={"Cache-Control": "no-store"},
+    )
+    response.set_cookie(
+        "darzdrive_vault",
+        token,
+        max_age=12 * 60 * 60,
+        httponly=True,
+        secure=VAULT_COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return response
+
+
+@app.post("/api/vault/lock")
+async def lock_vault(request: Request):
+    token = request.cookies.get("darzdrive_vault")
+    if token:
+        vault_sessions.pop(token, None)
+    response = JSONResponse(
+        {"status": "locked"},
+        headers={"Cache-Control": "no-store"},
+    )
+    response.delete_cookie(
+        "darzdrive_vault",
+        httponly=True,
+        secure=VAULT_COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return response
+
+
+@app.get("/api/vault/files")
+async def list_vault_files(request: Request):
+    require_vault_session(request)
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT vault_id, encrypted_metadata FROM vault_items "
+            "WHERE channel_id = ?",
+            (CHANNEL_ID,),
+        )
+        files = []
+        for row in cursor.fetchall():
+            metadata = decrypt_vault_metadata(row["encrypted_metadata"])
+            files.append({"vault_id": row["vault_id"], **metadata})
+        files.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+        return JSONResponse(
+            {"files": files},
+            headers={"Cache-Control": "no-store"},
+        )
+    finally:
+        conn.close()
+
+
+@app.post("/api/vault/files/{file_id}")
+async def move_file_to_vault(
+    file_id: int,
+    request: Request,
+    x_auth: str = Header(""),
+):
+    verify_auth(x_auth)
+    require_vault_session(request)
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT message_id, name, size, mime_type, folder, share_token, caption,
+                   channel_id, file_unique_id, telegram_deleted, is_favorite,
+                   folder_override, duration, created_at, user_id
+            FROM files WHERE id = ? AND channel_id = ?
+            """,
+            (file_id, CHANNEL_ID),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="File not found.")
+        if row["telegram_deleted"]:
+            raise HTTPException(status_code=409, detail="A deleted Telegram file cannot be vaulted.")
+        metadata = dict(row)
+        vault_id = secrets.token_urlsafe(18)
+        encrypted = encrypt_vault_metadata(metadata)
+        cursor.execute(
+            "SELECT key_check FROM vault_config WHERE channel_id = ?",
+            (CHANNEL_ID,),
+        )
+        key_config = cursor.fetchone()
+        if key_config and not secrets.compare_digest(
+            key_config["key_check"], vault_key_check(VAULT_KEY)
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="Vault key configuration does not match the stored metadata.",
+            )
+        if not key_config:
+            cursor.execute(
+                "INSERT INTO vault_config (channel_id, key_check) VALUES (?, ?)",
+                (CHANNEL_ID, vault_key_check(VAULT_KEY)),
+            )
+        cursor.execute(
+            """
+            INSERT INTO vault_items (vault_id, channel_id, message_ref, encrypted_metadata)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                vault_id,
+                CHANNEL_ID,
+                vault_message_ref(metadata["message_id"]),
+                encrypted,
+            ),
+        )
+        cursor.execute(
+            "DELETE FROM files WHERE id = ? AND channel_id = ?",
+            (file_id, CHANNEL_ID),
+        )
+        conn.commit()
+        thumb_path = os.path.join(THUMB_DIR, f"{metadata['message_id']}.jpg")
+        if os.path.exists(thumb_path):
+            os.remove(thumb_path)
+        return {"status": "ok", "vault_id": vault_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/vault/files/{vault_id}/restore")
+async def restore_file_from_vault(
+    vault_id: str,
+    request: Request,
+    x_auth: str = Header(""),
+):
+    verify_auth(x_auth)
+    require_vault_session(request)
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT encrypted_metadata FROM vault_items "
+            "WHERE vault_id = ? AND channel_id = ?",
+            (vault_id, CHANNEL_ID),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Vault item not found.")
+        metadata = decrypt_vault_metadata(row["encrypted_metadata"])
+        cursor.execute(
+            """
+            INSERT INTO files
+                (message_id, name, size, mime_type, folder, share_token, caption,
+                 channel_id, file_unique_id, telegram_deleted, is_favorite,
+                 folder_override, duration, created_at, user_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(channel_id, message_id) DO NOTHING
+            """,
+            (
+                metadata["message_id"],
+                metadata["name"],
+                metadata["size"],
+                metadata["mime_type"],
+                metadata["folder"],
+                metadata["share_token"],
+                metadata["caption"],
+                CHANNEL_ID,
+                metadata["file_unique_id"],
+                int(bool(metadata.get("telegram_deleted"))),
+                metadata["is_favorite"],
+                metadata["folder_override"],
+                metadata["duration"],
+                metadata["created_at"],
+                metadata["user_id"],
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(
+                status_code=409,
+                detail="A file with this Telegram message ID already exists outside the vault.",
+            )
+        cursor.execute(
+            "DELETE FROM vault_items WHERE vault_id = ? AND channel_id = ?",
+            (vault_id, CHANNEL_ID),
+        )
+        conn.commit()
+        return {"status": "ok"}
+    finally:
+        conn.close()
+
+
+@app.api_route("/api/vault/thumb/{vault_id}", methods=["GET", "HEAD"])
+async def get_vault_thumbnail(vault_id: str, request: Request):
+    require_vault_session(request)
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT encrypted_metadata FROM vault_items "
+            "WHERE vault_id = ? AND channel_id = ?",
+            (vault_id, CHANNEL_ID),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Vault item not found.")
+        metadata = decrypt_vault_metadata(row["encrypted_metadata"])
+    finally:
+        conn.close()
+    if metadata.get("telegram_deleted"):
+        raise HTTPException(status_code=404, detail="Media has been deleted from Telegram.")
+    thumb_path = await get_or_create_thumbnail(int(metadata["message_id"]))
+    if not thumb_path or not os.path.exists(thumb_path):
+        raise HTTPException(status_code=404, detail="Thumbnail not available.")
+    return FileResponse(
+        thumb_path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.api_route("/api/vault/stream/{vault_id}", methods=["GET", "HEAD"])
+async def stream_vault_file(vault_id: str, request: Request, dl: int = 0):
+    require_vault_session(request)
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT encrypted_metadata FROM vault_items "
+            "WHERE vault_id = ? AND channel_id = ?",
+            (vault_id, CHANNEL_ID),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Vault item not found.")
+        metadata = decrypt_vault_metadata(row["encrypted_metadata"])
+    finally:
+        conn.close()
+    if metadata.get("telegram_deleted"):
+        raise HTTPException(status_code=404, detail="Media has been deleted from Telegram.")
+    return await stream_telegram_media(
+        int(metadata["message_id"]),
+        request,
+        str(metadata["name"]),
+        dl,
+        {**metadata, "_private": True},
+    )
+
+
 SYNC_PAGE_SIZE = 100
 sync_start_lock = asyncio.Lock()
+sync_run_lock = asyncio.Lock()
 sync_state = {
     "running": False,
     "status": "idle",
@@ -2443,10 +2936,193 @@ sync_state = {
     "failed": 0,
     "missing": 0,
     "current_message_id": None,
+    "last_message_id": 0,
+    "last_success_at": None,
     "error": None,
 }
 
-async def synchronize_channel_history():
+def sync_error_detail(error: Exception) -> str:
+    error_name = type(error).__name__
+    if error_name in {
+        "ChannelPrivate", "ChatAdminRequired", "PeerIdInvalid",
+        "ChannelInvalid", "ChatIdInvalid", "UserNotParticipant",
+        "UserBannedInChannel",
+    }:
+        return (
+            "Telegram denied access to the configured channel history. Confirm "
+            "CHANNEL_ID is the channel's numeric -100… ID and the bot is a channel "
+            "administrator with permission to read posts."
+        )
+    if error_name in {"AuthKeyUnregistered", "Unauthorized", "SessionRevoked"}:
+        return "The Telegram bot session is no longer authorized; reconnect the bot."
+
+    message = str(error).strip() or error_name
+    for secret in (
+        BOT_TOKEN,
+        API_HASH,
+        ADMIN_PASS,
+        VAULT_SECRET,
+        os.getenv("TURSO_AUTH_TOKEN", ""),
+        os.getenv("TURSO_DATABASE_URL", ""),
+    ):
+        if secret:
+            message = message.replace(secret, "[redacted]")
+    return f"{error_name}: {message[:500]}"
+
+
+def record_channel_update_error(error: Exception) -> None:
+    detail = sync_error_detail(error)
+    sync_state["status"] = "failed"
+    sync_state["error"] = detail
+    sync_state["failed"] += 1
+    try:
+        conn = connect_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO channel_sync_state (channel_id, last_message_id, last_error)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET last_error = excluded.last_error
+                """,
+                (CHANNEL_ID, sync_state["last_message_id"], detail),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as db_error:
+        print(
+            "[channel_sync] Unable to persist channel-update error: "
+            f"{sync_error_detail(db_error)}"
+        )
+
+
+def save_channel_message(cursor, message: Message) -> bool:
+    metadata = channel_message_file(message)
+    if metadata is None:
+        return False
+    vault_row = None
+    if VAULT_KEY is not None:
+        cursor.execute(
+            "SELECT vault_id, encrypted_metadata FROM vault_items "
+            "WHERE channel_id = ? AND message_ref = ?",
+            (CHANNEL_ID, vault_message_ref(metadata["message_id"])),
+        )
+        vault_row = cursor.fetchone()
+    if vault_row:
+        vault_metadata = decrypt_vault_metadata(vault_row["encrypted_metadata"])
+        vault_metadata.update({
+            "name": metadata["name"],
+            "size": metadata["size"],
+            "mime_type": metadata["mime_type"],
+            "folder": metadata["folder"],
+            "caption": metadata["caption"],
+            "file_unique_id": metadata["file_unique_id"],
+            "duration": metadata["duration"],
+            "created_at": metadata["created_at"],
+            "telegram_deleted": False,
+        })
+        cursor.execute(
+            "UPDATE vault_items SET encrypted_metadata = ? WHERE vault_id = ?",
+            (encrypt_vault_metadata(vault_metadata), vault_row["vault_id"]),
+        )
+        return False
+    cursor.execute(
+        "SELECT 1 FROM files WHERE channel_id = ? AND message_id = ?",
+        (CHANNEL_ID, metadata["message_id"]),
+    )
+    is_new_message = cursor.fetchone() is None
+    cursor.execute(
+        """
+        INSERT INTO files
+            (message_id, name, size, mime_type, folder, caption, channel_id,
+             created_at, file_unique_id, duration, telegram_deleted)
+        VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, ?, 0)
+        ON CONFLICT(channel_id, message_id) DO UPDATE SET
+            name = excluded.name,
+            size = excluded.size,
+            mime_type = excluded.mime_type,
+            folder = CASE WHEN files.folder_override = 1
+                THEN files.folder ELSE excluded.folder END,
+            caption = excluded.caption,
+            file_unique_id = COALESCE(excluded.file_unique_id, files.file_unique_id),
+            duration = excluded.duration,
+            telegram_deleted = 0
+        """,
+        (
+            metadata["message_id"],
+            metadata["name"],
+            metadata["size"],
+            metadata["mime_type"],
+            metadata["folder"],
+            metadata["caption"],
+            CHANNEL_ID,
+            metadata["created_at"],
+            metadata["file_unique_id"],
+            metadata["duration"],
+        ),
+    )
+    return is_new_message
+
+
+def update_sync_checkpoint(cursor, message_id: int) -> None:
+    cursor.execute(
+        """
+        INSERT INTO channel_sync_state (channel_id, last_message_id)
+        VALUES (?, ?)
+        ON CONFLICT(channel_id) DO UPDATE SET
+            last_message_id = MAX(channel_sync_state.last_message_id, excluded.last_message_id)
+        """,
+        (CHANNEL_ID, message_id),
+    )
+
+
+async def persist_live_channel_message(message: Message) -> None:
+    if not getattr(getattr(message, "chat", None), "id", None) == CHANNEL_ID:
+        return
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        indexed = save_channel_message(cursor, message)
+        if indexed:
+            update_sync_checkpoint(cursor, int(message.id))
+        conn.commit()
+        if not indexed:
+            return
+        media = channel_message_file(message)
+        if media and (
+            media["mime_type"].startswith("video/")
+            or media["mime_type"].startswith("image/")
+        ):
+            asyncio.create_task(get_or_create_thumbnail(int(message.id)))
+    finally:
+        conn.close()
+
+
+@bot.on_message(filters.chat(CHANNEL_ID) & filters.media)
+async def index_new_channel_media(_client: Client, message: Message):
+    try:
+        await persist_live_channel_message(message)
+    except Exception as exc:
+        print(f"[channel_sync] Live message {message.id} failed: {sync_error_detail(exc)}")
+        record_channel_update_error(exc)
+
+
+@bot.on_edited_message(filters.chat(CHANNEL_ID))
+async def update_edited_channel_media(_client: Client, message: Message):
+    try:
+        await persist_live_channel_message(message)
+    except Exception as exc:
+        print(f"[channel_sync] Edited message {message.id} failed: {sync_error_detail(exc)}")
+        record_channel_update_error(exc)
+
+
+async def synchronize_channel_history(full_scan: bool = False):
+    async with sync_run_lock:
+        await _synchronize_channel_history(full_scan)
+
+
+async def _synchronize_channel_history(full_scan: bool = False):
     sync_state.update({
         "running": True,
         "status": "running",
@@ -2458,110 +3134,150 @@ async def synchronize_channel_history():
         "current_message_id": None,
         "error": None,
     })
-    offset_id = 0
-    seen_message_ids = set()
+    history_max_id = None
+    seen_message_ids: set[int] = set()
     history_scan_complete = False
     try:
+        channel = await bot.get_chat(CHANNEL_ID)
+        if channel is None:
+            raise RuntimeError(
+                "Telegram returned no channel for CHANNEL_ID; verify the numeric channel ID."
+            )
+        bot_identity = await bot.get_me()
+        membership = await bot.get_chat_member(CHANNEL_ID, bot_identity.id)
+        bot_role = str(getattr(membership.status, "value", membership.status)).lower()
+        if bot_role.endswith(("left", "kicked")):
+            raise RuntimeError(
+                "The connected bot is not a member of CHANNEL_ID. Add it as a channel administrator."
+            )
+        if not bot_role.endswith(("administrator", "creator")):
+            print(
+                "[channel_sync] Bot can access the channel but is not an administrator; "
+                "channel-post updates and uploads may be unavailable."
+            )
+        conn = connect_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT last_message_id, last_success_at FROM channel_sync_state "
+                "WHERE channel_id = ?",
+                (CHANNEL_ID,),
+            )
+            checkpoint = cursor.fetchone()
+            last_message_id = int(checkpoint["last_message_id"]) if checkpoint else 0
+            previous_sync = checkpoint["last_success_at"] if checkpoint else None
+            if previous_sync is None:
+                full_scan = True
+            starting_checkpoint = 0 if full_scan else last_message_id
+            sync_state["last_message_id"] = last_message_id
+            sync_state["last_success_at"] = previous_sync
+        finally:
+            conn.close()
+
+        if full_scan:
+            last_message_id = 0
+
         while True:
-            page = [
-                message
-                async for message in bot.get_chat_history(
-                    CHANNEL_ID,
-                    limit=SYNC_PAGE_SIZE,
-                    offset_id=offset_id,
-                )
-            ]
+            for attempt in range(4):
+                try:
+                    page = [
+                        message
+                        async for message in bot.get_chat_history(
+                            CHANNEL_ID,
+                            limit=SYNC_PAGE_SIZE,
+                            max_id=history_max_id or 0,
+                        )
+                    ]
+                    break
+                except FloodWait as exc:
+                    if attempt == 3:
+                        raise
+                    wait_seconds = int(getattr(exc, "value", 1) or 1)
+                    print(
+                        f"[channel_sync] Telegram FloodWait; retrying after {wait_seconds}s"
+                    )
+                    await asyncio.sleep(wait_seconds + 1)
             if not page:
                 history_scan_complete = True
                 break
 
             oldest_id = min(int(message.id) for message in page)
+            new_messages = [
+                message for message in page
+                if full_scan or int(message.id) > starting_checkpoint
+            ]
+            if not new_messages:
+                history_scan_complete = True
+                break
+
             page_imported = 0
             page_skipped = 0
             page_failed = 0
             conn = connect_db()
             try:
                 cursor = conn.cursor()
-                for message in page:
-                    sync_state["scanned"] += 1
-                    sync_state["current_message_id"] = int(message.id)
-                    try:
-                        metadata = channel_message_file(message)
-                    except Exception as exc:
-                        page_failed += 1
-                        print(
-                            "[channel_sync] Message "
-                            f"{message.id} metadata failed: {type(exc).__name__}"
-                        )
-                        continue
-                    if metadata is None:
-                        page_skipped += 1
-                        continue
-                    seen_message_ids.add(metadata["message_id"])
-                    try:
-                        cursor.execute(
-                            """
-                            INSERT INTO files
-                                (message_id, name, size, mime_type, folder, caption,
-                                 channel_id, created_at, file_unique_id, telegram_deleted)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?, 0)
-                            ON CONFLICT(channel_id, message_id) DO NOTHING
-                            """,
-                            (
-                                metadata["message_id"],
-                                metadata["name"],
-                                metadata["size"],
-                                metadata["mime_type"],
-                                metadata["folder"],
-                                metadata["caption"],
-                                CHANNEL_ID,
-                                metadata["created_at"],
-                                metadata["file_unique_id"],
-                            ),
-                        )
-                        if cursor.rowcount:
+                try:
+                    for message in new_messages:
+                        sync_state["scanned"] += 1
+                        sync_state["current_message_id"] = int(message.id)
+                        message_id = int(message.id)
+                        if full_scan:
+                            seen_message_ids.add(message_id)
+                        if save_channel_message(cursor, message):
                             page_imported += 1
+                            metadata = channel_message_file(message)
+                            if metadata and (
+                                metadata["mime_type"].startswith("video/")
+                                or metadata["mime_type"].startswith("image/")
+                            ):
+                                asyncio.create_task(get_or_create_thumbnail(message_id))
                         else:
                             page_skipped += 1
-                        cursor.execute(
-                            """
-                            UPDATE files
-                            SET file_unique_id = COALESCE(?, file_unique_id),
-                                telegram_deleted = 0
-                            WHERE channel_id = ? AND message_id = ?
-                            """,
-                            (
-                                metadata["file_unique_id"],
-                                CHANNEL_ID,
-                                metadata["message_id"],
-                            ),
-                        )
-                    except Exception as exc:
-                        page_failed += 1
-                        print(
-                            "[channel_sync] Message "
-                            f"{metadata['message_id']} failed: {type(exc).__name__}"
-                        )
-                conn.commit()
+                    if page_failed:
+                        conn.rollback()
+                    else:
+                        newest_id = max(int(message.id) for message in new_messages)
+                        update_sync_checkpoint(cursor, newest_id)
+                        conn.commit()
+                        last_message_id = max(last_message_id, newest_id)
+                        sync_state["last_message_id"] = last_message_id
+                except Exception as exc:
+                    page_failed += 1
+                    sync_state["error"] = sync_error_detail(exc)
+                    conn.rollback()
             finally:
                 conn.close()
 
             sync_state["imported"] += page_imported
             sync_state["skipped"] += page_skipped
             sync_state["failed"] += page_failed
+            if page_failed:
+                sync_state["status"] = "failed"
+                if not sync_state["error"]:
+                    sync_state["error"] = (
+                        "One or more channel messages could not be indexed; "
+                        "the checkpoint was not advanced."
+                    )
+                break
+            if not full_scan and oldest_id <= starting_checkpoint:
+                history_scan_complete = True
+                break
             if len(page) < SYNC_PAGE_SIZE:
                 history_scan_complete = True
                 break
-            if offset_id and oldest_id >= offset_id:
+            if history_max_id is not None and oldest_id > history_max_id:
                 sync_state["status"] = "failed"
                 sync_state["error"] = (
-                    "Channel history pagination stopped advancing; "
-                    "missing files were not reconciled."
+                    "Channel history pagination stopped advancing; sync was stopped "
+                    "to avoid skipping channel messages."
                 )
                 break
-            offset_id = oldest_id
+            if oldest_id <= 1:
+                history_scan_complete = True
+                break
+            history_max_id = oldest_id - 1
 
-        if history_scan_complete and sync_state["failed"] == 0:
+        if full_scan and history_scan_complete and sync_state["failed"] == 0:
             conn = connect_db()
             try:
                 cursor = conn.cursor()
@@ -2581,22 +3297,71 @@ async def synchronize_channel_history():
                             (CHANNEL_ID, message_id),
                         )
                         missing_count += max(cursor.rowcount, 0)
+                cursor.execute(
+                    "SELECT vault_id, encrypted_metadata FROM vault_items "
+                    "WHERE channel_id = ?",
+                    (CHANNEL_ID,),
+                )
+                for vault_row in cursor.fetchall():
+                    metadata = decrypt_vault_metadata(vault_row["encrypted_metadata"])
+                    if (
+                        int(metadata["message_id"]) not in seen_message_ids
+                        and not metadata.get("telegram_deleted")
+                    ):
+                        metadata["telegram_deleted"] = True
+                        cursor.execute(
+                            "UPDATE vault_items SET encrypted_metadata = ? "
+                            "WHERE vault_id = ?",
+                            (
+                                encrypt_vault_metadata(metadata),
+                                vault_row["vault_id"],
+                            ),
+                        )
+                        missing_count += 1
                 conn.commit()
                 sync_state["missing"] = missing_count
             finally:
                 conn.close()
 
         if sync_state["status"] != "failed":
+            conn = connect_db()
+            try:
+                conn.cursor().execute(
+                    "UPDATE channel_sync_state SET last_success_at = CURRENT_TIMESTAMP, "
+                    "last_error = NULL WHERE channel_id = ?",
+                    (CHANNEL_ID,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            sync_state["last_success_at"] = "just now"
             sync_state["status"] = "completed"
     except Exception as exc:
         sync_state["status"] = "failed"
-        sync_state["error"] = "Unable to read or save channel history."
-        print(f"[channel_sync] Sync failed: {type(exc).__name__}")
+        sync_state["error"] = sync_error_detail(exc)
+        try:
+            conn = connect_db()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """
+                    INSERT INTO channel_sync_state (channel_id, last_message_id, last_error)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(channel_id) DO UPDATE SET last_error = excluded.last_error
+                    """,
+                    (CHANNEL_ID, sync_state["last_message_id"], sync_state["error"]),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as db_exc:
+            print(f"[channel_sync] Could not persist sync error: {sync_error_detail(db_exc)}")
+        print(f"[channel_sync] Sync failed: {sync_state['error']}")
     finally:
         sync_state["running"] = False
 
 @app.post("/api/sync")
-async def start_channel_sync(x_auth: str = Header("")):
+async def start_channel_sync(full_scan: bool = False, x_auth: str = Header("")):
     verify_auth(x_auth)
     if CHANNEL_ID == 0:
         raise HTTPException(status_code=503, detail="CHANNEL_ID is not configured")
@@ -2614,13 +3379,33 @@ async def start_channel_sync(x_auth: str = Header("")):
             "current_message_id": None,
             "error": None,
         })
-        asyncio.create_task(synchronize_channel_history())
+        asyncio.create_task(synchronize_channel_history(full_scan=full_scan))
         return dict(sync_state)
 
 @app.get("/api/sync/status")
 async def get_channel_sync_status(x_auth: str = Header("")):
     verify_auth(x_auth)
-    return dict(sync_state)
+    status = dict(sync_state)
+    if not status["running"]:
+        conn = connect_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT last_message_id, last_success_at, last_error "
+                "FROM channel_sync_state WHERE channel_id = ?",
+                (CHANNEL_ID,),
+            )
+            row = cursor.fetchone()
+            if row:
+                status["last_message_id"] = int(row["last_message_id"] or 0)
+                status["last_success_at"] = row["last_success_at"]
+                if row["last_error"] and not status["error"]:
+                    status["error"] = row["last_error"]
+                    if status["status"] in {"idle", "completed"}:
+                        status["status"] = "failed"
+        finally:
+            conn.close()
+    return status
 
 @app.api_route("/api/files", methods=["GET", "HEAD"])
 async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = Header("")):
@@ -2727,6 +3512,69 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
         "base_path": folder,
         "folder_name": folder.split("/")[-1] if folder != "/" else "My Drive"
     }
+
+
+@app.patch("/api/files/{file_id}/favorite")
+async def set_file_favorite(file_id: int, request: Request, x_auth: str = Header("")):
+    verify_auth(x_auth)
+    payload = await request.json()
+    favorite = payload.get("favorite")
+    if not isinstance(favorite, bool):
+        raise HTTPException(status_code=400, detail="favorite must be true or false.")
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE files SET is_favorite = ? WHERE id = ? AND channel_id = ?",
+            (int(favorite), file_id, CHANNEL_ID),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="File not found.")
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "ok", "favorite": favorite}
+
+
+@app.post("/api/files/bulk-move")
+async def bulk_move_files(request: Request, x_auth: str = Header("")):
+    verify_auth(x_auth)
+    payload = await request.json()
+    file_ids = payload.get("ids")
+    if (
+        not isinstance(file_ids, list)
+        or not file_ids
+        or len(file_ids) > 500
+        or any(not isinstance(file_id, int) or isinstance(file_id, bool) for file_id in file_ids)
+    ):
+        raise HTTPException(status_code=400, detail="Provide between 1 and 500 file IDs.")
+    destination = normalize_folder_path(payload.get("folder", "/"))
+
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT 1 FROM folders WHERE path = ? AND channel_id = ?
+            UNION
+            SELECT 1 FROM files WHERE folder = ? AND channel_id = ? LIMIT 1
+            """,
+            (destination, CHANNEL_ID, destination, CHANNEL_ID),
+        )
+        if destination != "/" and not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="Destination folder not found.")
+        placeholders = ",".join("?" for _ in file_ids)
+        cursor.execute(
+            f"UPDATE files SET folder = ?, folder_override = 1 WHERE channel_id = ? "
+            f"AND id IN ({placeholders}) AND telegram_deleted = 0",
+            (destination, CHANNEL_ID, *file_ids),
+        )
+        moved = cursor.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "ok", "moved": moved, "folder": destination}
+
 
 @app.get("/api/folders/share-token")
 async def get_folder_token_api(path: str = "/", x_auth: str = Header("")):
@@ -2874,10 +3722,9 @@ async def get_shared_folder_files(token: str, subfolder: str = "", all_files: bo
 async def create_folder(request: Request, x_auth: str = Header("")):
     verify_auth(x_auth)
     data = await request.json()
-    path = data.get("path", "").strip()
-    if not path.startswith("/"):
-        path = "/" + path
-    path = path.rstrip("/") or "/"
+    path = normalize_folder_path(data.get("path", ""))
+    if path == "/":
+        raise HTTPException(status_code=400, detail="The root folder already exists.")
     
     conn = connect_db()
     c = conn.cursor()
@@ -2908,15 +3755,16 @@ async def upload_file(
     x_auth: str = Header("")
 ):
     verify_auth(x_auth)
-    if not folder.startswith("/"):
-        folder = "/" + folder
-    folder = folder.rstrip("/") or "/"
+    folder = normalize_folder_path(folder)
+    safe_filename = os.path.basename(file.filename or "upload")
+    if safe_filename in {"", ".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid file name.")
 
-    mime_type = file.content_type or mimetypes.guess_type(file.filename)[0] or "application/octet-stream"
+    mime_type = file.content_type or mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
     share_token = secrets.token_urlsafe(12)
 
     temp_dir = tempfile.mkdtemp(prefix="tg_up_")
-    temp_path = os.path.join(temp_dir, file.filename)
+    temp_path = os.path.join(temp_dir, safe_filename)
     file_size = 0
 
     try:
@@ -2931,8 +3779,8 @@ async def upload_file(
         msg = await bot.send_document(
             chat_id=CHANNEL_ID,
             document=temp_path,
-            file_name=file.filename,
-            caption=f"Folder: `{folder}` | File: `{file.filename}`"
+            file_name=safe_filename,
+            caption=f"Folder: `{folder}` | File: `{safe_filename}`"
         )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2948,7 +3796,7 @@ async def upload_file(
         ON CONFLICT(channel_id, message_id) DO NOTHING
         """,
         (
-            msg.id, file.filename, file_size, mime_type, folder, share_token,
+            msg.id, safe_filename, file_size, mime_type, folder, share_token,
             msg.caption or "", CHANNEL_ID, msg.date.isoformat(),
             (channel_message_file(msg) or {}).get("file_unique_id"),
         )
@@ -2956,7 +3804,7 @@ async def upload_file(
     conn.commit()
     conn.close()
 
-    return {"status": "ok", "message_id": msg.id, "name": file.filename, "share_token": share_token}
+    return {"status": "ok", "message_id": msg.id, "name": safe_filename, "share_token": share_token}
 
 @app.post("/api/upload/chunk")
 async def upload_chunk(
@@ -2980,9 +3828,7 @@ async def upload_chunk(
     if clean_upload_id in completed_chunk_uploads:
         return completed_chunk_uploads[clean_upload_id]
 
-    if not folder.startswith("/"):
-        folder = "/" + folder
-    folder = folder.rstrip("/") or "/"
+    folder = normalize_folder_path(folder)
     clean_name = os.path.basename(file_name)
 
     base_dir = get_chunk_base_dir()
@@ -3132,32 +3978,48 @@ async def delete_file(file_id: int, x_auth: str = Header("")):
 async def batch_delete_files(request: Request, x_auth: str = Header("")):
     verify_auth(x_auth)
     data = await request.json()
-    file_ids = data.get("ids", [])
+    file_ids = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(file_ids, list) or len(file_ids) > 500:
+        raise HTTPException(status_code=400, detail="Provide at most 500 file IDs.")
     if not file_ids:
-        return {"status": "ok", "deleted": 0}
+        return {"status": "ok", "deleted": 0, "failed": 0}
 
     conn = connect_db()
-    c = conn.cursor()
     deleted = 0
-    for fid in file_ids:
-        c.execute(
-            "SELECT message_id FROM files WHERE id = ? AND channel_id = ?",
-            (fid, CHANNEL_ID),
-        )
-        row = c.fetchone()
-        if row:
-            try:
-                await bot.delete_messages(CHANNEL_ID, row[0])
-            except Exception:
-                pass
+    failed = 0
+    try:
+        c = conn.cursor()
+        for file_id in file_ids:
+            if not isinstance(file_id, int) or isinstance(file_id, bool):
+                failed += 1
+                continue
             c.execute(
-                "DELETE FROM files WHERE id = ? AND channel_id = ?",
-                (fid, CHANNEL_ID),
+                "SELECT message_id, telegram_deleted FROM files "
+                "WHERE id = ? AND channel_id = ?",
+                (file_id, CHANNEL_ID),
             )
-            deleted += 1
-    conn.commit()
-    conn.close()
-    return {"status": "ok", "deleted": deleted}
+            row = c.fetchone()
+            if not row:
+                failed += 1
+                continue
+            try:
+                if not row["telegram_deleted"]:
+                    await bot.delete_messages(CHANNEL_ID, row["message_id"])
+                c.execute(
+                    "DELETE FROM files WHERE id = ? AND channel_id = ?",
+                    (file_id, CHANNEL_ID),
+                )
+                deleted += 1
+            except Exception as exc:
+                failed += 1
+                print(
+                    f"[batch_delete] File {file_id} could not be deleted: "
+                    f"{sync_error_detail(exc)}"
+                )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "ok", "deleted": deleted, "failed": failed}
 
 @app.api_route("/dl/{message_id}", methods=["GET", "HEAD"], operation_id="dl_file_by_id")
 @app.api_route("/dl/{message_id}/{filename:path}", methods=["GET", "HEAD"], operation_id="dl_file_by_id_name")
@@ -3168,17 +4030,31 @@ async def dl_file(message_id: int, request: Request, filename: str = ""):
 @app.api_route("/stream/{message_id}/{filename:path}", methods=["GET", "HEAD"], operation_id="stream_file_by_id_name")
 async def stream_file(message_id: int, request: Request, filename: str = "", dl: int = 0):
     conn = connect_db()
-    c = conn.cursor()
-    c.execute(
-        "SELECT id, name, size, mime_type FROM files "
-        "WHERE message_id = ? AND channel_id = ?",
-        (message_id, CHANNEL_ID),
-    )
-    row = c.fetchone()
-    conn.close()
+    try:
+        c = conn.cursor()
+        c.execute(
+            "SELECT id, name, size, mime_type, telegram_deleted FROM files "
+            "WHERE message_id = ? AND channel_id = ?",
+            (message_id, CHANNEL_ID),
+        )
+        row = c.fetchone()
+        row = dict(row) if row else None
+    finally:
+        conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="File not found")
+    if row["telegram_deleted"]:
+        raise HTTPException(status_code=404, detail="Media has been deleted from Telegram")
+    return await stream_telegram_media(message_id, request, filename, dl, row)
 
+
+async def stream_telegram_media(
+    message_id: int,
+    request: Request,
+    filename: str,
+    dl: int,
+    row: dict,
+):
     msg = await bot.get_messages(CHANNEL_ID, message_id)
     if not msg or not msg.media:
         raise HTTPException(status_code=404, detail="Media not found on Telegram")
@@ -3254,6 +4130,8 @@ async def stream_file(message_id: int, request: Request, filename: str = "", dl:
         "Content-Length": str(total_to_send),
         "Content-Disposition": f'{disposition}; filename="{safe_ascii_name}"; filename*=UTF-8\'\'{quoted_utf8_name}',
     }
+    if row.get("_private"):
+        headers["Cache-Control"] = "private, no-store"
 
     if is_range:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
@@ -3306,8 +4184,8 @@ async def get_file_by_message_id(message_id: int):
     c.execute(
         """
         SELECT id, message_id, name, size, mime_type, folder, caption,
-               channel_id, created_at
-        FROM files WHERE message_id = ? AND channel_id = ?
+               channel_id, created_at, duration, is_favorite
+        FROM files WHERE message_id = ? AND channel_id = ? AND telegram_deleted = 0
         """,
         (message_id, CHANNEL_ID),
     )
@@ -3319,8 +4197,9 @@ async def get_file_by_message_id(message_id: int):
     folder = file_data.get("folder", "/")
     c.execute(
         """
-        SELECT id, message_id, name, size, mime_type, folder, created_at
-        FROM files WHERE folder = ? AND channel_id = ? ORDER BY id ASC
+        SELECT id, message_id, name, size, mime_type, folder, created_at, duration
+        FROM files WHERE folder = ? AND channel_id = ? AND telegram_deleted = 0
+        ORDER BY id ASC
         """,
         (folder, CHANNEL_ID),
     )

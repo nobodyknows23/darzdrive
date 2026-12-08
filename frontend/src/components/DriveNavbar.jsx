@@ -36,7 +36,7 @@ export default function DriveNavbar({ searchQuery, setSearchQuery, missingCount 
               type="search"
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="Search files and captions…"
+              placeholder="Search files by name…"
               className="w-full rounded-full border border-white/10 bg-slate-900/80 py-2 pl-10 pr-4 text-sm text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
             />
           </div>
