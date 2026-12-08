@@ -7,7 +7,6 @@ import tempfile
 import mimetypes
 import asyncio
 import urllib.parse
-import html
 from typing import Optional
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form, Request, HTTPException, Header, Response
@@ -25,9 +24,9 @@ API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
-ADMIN_PASS = os.getenv("ADMIN_PASS", "admin")
+ADMIN_PASS = os.getenv("ADMIN_PASS", "")
 PORT = int(os.getenv("PORT", "3005"))
-BASE_URL = os.getenv("BASE_URL", "https://drive.pwxstudy.site").rstrip("/")
+BASE_URL = os.getenv("BASE_URL", "").rstrip("/")
 ALLOWED_TELEGRAM_USERS = os.getenv("ALLOWED_TELEGRAM_USERS", "").strip()
 allowed_user_list = [u.strip().lower() for u in ALLOWED_TELEGRAM_USERS.split(",") if u.strip()]
 
@@ -51,6 +50,80 @@ def format_size_human(size_bytes: int) -> str:
         i += 1
     return f"{val:.2f} {units[i]}"
 
+def folder_from_caption(caption: str) -> str:
+    match = re.search(
+        r"(?:^|[\n|])\s*(?:folder|path)\s*:\s*`?([^`\n|]+)",
+        caption or "",
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return "/"
+    parts = [
+        part.strip()
+        for part in match.group(1).replace("\\", "/").split("/")
+        if part.strip() and part.strip() not in {".", ".."}
+    ]
+    return "/" + "/".join(parts) if parts else "/"
+
+def channel_message_file(message: Message) -> dict | None:
+    media_types = (
+        "document",
+        "video",
+        "audio",
+        "animation",
+        "voice",
+        "video_note",
+        "sticker",
+    )
+    media = next(
+        (getattr(message, media_type, None) for media_type in media_types
+         if getattr(message, media_type, None) is not None),
+        None,
+    )
+    media_type = next(
+        (name for name in media_types if getattr(message, name, None) is media),
+        "",
+    )
+    photo = getattr(message, "photo", None)
+    if media is None and photo:
+        media = photo[-1] if isinstance(photo, (list, tuple)) else photo
+        media_type = "photo"
+    if media is None:
+        return None
+
+    message_id = int(message.id)
+    caption = getattr(message, "caption", None) or ""
+    file_name = getattr(media, "file_name", None)
+    if not file_name:
+        extension = {
+            "video": ".mp4",
+            "audio": ".mp3",
+            "animation": ".mp4",
+            "voice": ".ogg",
+            "video_note": ".mp4",
+            "photo": ".jpg",
+        }.get(media_type, "")
+        file_name = f"{media_type or 'file'}_{message_id}{extension}"
+    mime_type = getattr(media, "mime_type", None)
+    if not mime_type:
+        mime_type = mimetypes.guess_type(file_name)[0]
+    if not mime_type and media_type == "photo":
+        mime_type = "image/jpeg"
+    if not mime_type:
+        mime_type = "application/octet-stream"
+
+    message_date = getattr(message, "date", None)
+    created_at = message_date.isoformat() if message_date else None
+    return {
+        "message_id": message_id,
+        "name": os.path.basename(file_name),
+        "size": int(getattr(media, "file_size", 0) or 0),
+        "mime_type": mime_type,
+        "folder": folder_from_caption(caption),
+        "caption": caption,
+        "created_at": created_at,
+    }
+
 def init_db():
     conn = connect_db()
     c = conn.cursor()
@@ -64,6 +137,8 @@ def init_db():
                 mime_type TEXT NOT NULL,
                 folder TEXT DEFAULT '/',
                 share_token TEXT,
+                caption TEXT,
+                channel_id INTEGER,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -72,6 +147,7 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 path TEXT UNIQUE NOT NULL,
                 share_token TEXT UNIQUE,
+                channel_id INTEGER,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -81,23 +157,18 @@ def init_db():
         file_columns = table_columns(c, "files")
         if "share_token" not in file_columns:
             c.execute("ALTER TABLE files ADD COLUMN share_token TEXT")
-            c.execute("SELECT id FROM files WHERE share_token IS NULL")
-            for (file_id,) in c.fetchall():
-                c.execute(
-                    "UPDATE files SET share_token = ? WHERE id = ?",
-                    (secrets.token_urlsafe(12), file_id),
-                )
+        if "caption" not in file_columns:
+            c.execute("ALTER TABLE files ADD COLUMN caption TEXT")
+        if "channel_id" not in file_columns:
+            c.execute("ALTER TABLE files ADD COLUMN channel_id INTEGER")
+        c.execute("UPDATE files SET share_token = NULL WHERE channel_id IS NULL")
 
         folder_columns = table_columns(c, "folders")
         if "share_token" not in folder_columns:
             c.execute("ALTER TABLE folders ADD COLUMN share_token TEXT")
-
-        c.execute("SELECT id, path FROM folders WHERE share_token IS NULL")
-        for fid, fpath in c.fetchall():
-            c.execute(
-                "UPDATE folders SET share_token = ? WHERE id = ?",
-                (secrets.token_urlsafe(14), fid),
-            )
+        if "channel_id" not in folder_columns:
+            c.execute("ALTER TABLE folders ADD COLUMN channel_id INTEGER")
+        c.execute("UPDATE folders SET share_token = NULL WHERE channel_id IS NULL")
 
         if "user_id" not in file_columns:
             c.execute("ALTER TABLE files ADD COLUMN user_id INTEGER")
@@ -115,16 +186,27 @@ def init_db():
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_files_channel_message "
+            "ON files (channel_id, message_id)"
+        )
 
-        c.execute("SELECT DISTINCT folder FROM files WHERE folder IS NOT NULL")
+        c.execute(
+            "SELECT DISTINCT folder FROM files "
+            "WHERE folder IS NOT NULL AND channel_id = ?",
+            (CHANNEL_ID,),
+        )
         for (fld,) in c.fetchall():
             if fld:
-                c.execute("SELECT id FROM folders WHERE path = ?", (fld,))
-                if not c.fetchone():
-                    c.execute(
-                        "INSERT OR IGNORE INTO folders (path, share_token) VALUES (?, ?)",
-                        (fld, secrets.token_urlsafe(14)),
-                    )
+                c.execute(
+                    """
+                    INSERT INTO folders (path, channel_id)
+                    VALUES (?, ?)
+                    ON CONFLICT(path) DO UPDATE
+                    SET channel_id = excluded.channel_id
+                    """,
+                    (fld, CHANNEL_ID),
+                )
 
         conn.commit()
     except Exception as exc:
@@ -146,12 +228,25 @@ def get_folder_share_token(path: str, user_id: int | None = None) -> str:
     row = c.fetchone()
     if row and row[0]:
         token = row[0]
+        c.execute(
+            "UPDATE folders SET channel_id = ? WHERE path = ?",
+            (CHANNEL_ID, path),
+        )
         if user_id:
             c.execute("UPDATE folders SET user_id = ? WHERE path = ? AND user_id IS NULL", (user_id, path))
-            conn.commit()
+        conn.commit()
     else:
         token = secrets.token_urlsafe(14)
-        c.execute("INSERT INTO folders (path, share_token, user_id) VALUES (?, ?, ?) ON CONFLICT(path) DO UPDATE SET share_token = ?", (path, token, user_id, token))
+        c.execute(
+            """
+            INSERT INTO folders (path, share_token, user_id, channel_id)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                share_token = excluded.share_token,
+                channel_id = excluded.channel_id
+            """,
+            (path, token, user_id, CHANNEL_ID),
+        )
         conn.commit()
     conn.close()
     return token
@@ -437,7 +532,7 @@ async def get_or_create_thumbnail(message_id: int) -> Optional[str]:
         # 2. Try FFmpeg extraction fallback if video
         if shutil.which("ffmpeg"):
             try:
-                stream_url = f"http://127.0.0.1:{PORT}/stream/{message_id}?key={ADMIN_PASS}"
+                stream_url = f"http://127.0.0.1:{PORT}/stream/{message_id}"
                 tmp_path = f"{thumb_path}.tmp.{os.getpid()}.jpg"
                 cmd = [
                     "ffmpeg", "-y", "-ss", "00:00:02",
@@ -459,15 +554,17 @@ async def get_or_create_thumbnail(message_id: int) -> Optional[str]:
     return None
 
 @app.api_route("/thumb/{message_id}", methods=["GET", "HEAD"])
-async def serve_file_thumbnail(message_id: int, request: Request, token: str = "", key: str = ""):
-    if key != ADMIN_PASS:
-        conn = connect_db()
-        c = conn.cursor()
-        c.execute("SELECT share_token FROM files WHERE message_id = ?", (message_id,))
-        row = c.fetchone()
-        conn.close()
-        if not row or not token or row[0] != token:
-            raise HTTPException(status_code=401, detail="Unauthorized")
+async def serve_file_thumbnail(message_id: int, request: Request):
+    conn = connect_db()
+    c = conn.cursor()
+    c.execute(
+        "SELECT id FROM files WHERE message_id = ? AND channel_id = ?",
+        (message_id, CHANNEL_ID),
+    )
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="File not found")
 
     thumb_path = await get_or_create_thumbnail(message_id)
     if not thumb_path or not os.path.exists(thumb_path):
@@ -483,7 +580,10 @@ async def serve_file_thumbnail(message_id: int, request: Request, token: str = "
 async def serve_file_thumbnail_by_token(token: str):
     conn = connect_db()
     c = conn.cursor()
-    c.execute("SELECT message_id FROM files WHERE share_token = ?", (token,))
+    c.execute(
+        "SELECT message_id FROM files WHERE share_token = ? AND channel_id = ?",
+        (token, CHANNEL_ID),
+    )
     row = c.fetchone()
     conn.close()
     if not row:
@@ -683,16 +783,26 @@ async def perform_delete_folder(folder_path: str, user_id: int | None = None) ->
             conn.close()
             return False, "Aap sirf apna folder hi delete kar sakte hain!", 0
 
-    c.execute("SELECT id, message_id FROM files WHERE folder = ? OR folder LIKE ?", (folder_path, folder_path + "/%"))
+    c.execute(
+        "SELECT id, message_id FROM files WHERE channel_id = ? AND "
+        "(folder = ? OR folder LIKE ?)",
+        (CHANNEL_ID, folder_path, folder_path + "/%"),
+    )
     files_to_del = c.fetchall()
     for fid, mid in files_to_del:
         try:
             await bot.delete_messages(CHANNEL_ID, mid)
         except Exception:
             pass
-        c.execute("DELETE FROM files WHERE id = ?", (fid,))
+        c.execute(
+            "DELETE FROM files WHERE id = ? AND channel_id = ?",
+            (fid, CHANNEL_ID),
+        )
 
-    c.execute("DELETE FROM folders WHERE path = ? OR path LIKE ?", (folder_path, folder_path + "/%"))
+    c.execute(
+        "DELETE FROM folders WHERE channel_id = ? AND (path = ? OR path LIKE ?)",
+        (CHANNEL_ID, folder_path, folder_path + "/%"),
+    )
     c.execute("UPDATE bot_users SET active_folder = base_folder WHERE active_folder = ? OR active_folder LIKE ?", (folder_path, folder_path + "/%"))
     conn.commit()
     conn.close()
@@ -703,16 +813,16 @@ async def build_folders_view(u: dict):
     c = conn.cursor()
     c.execute("""
         SELECT id, path, share_token FROM folders 
-        WHERE path = ? OR path LIKE ? 
+        WHERE channel_id = ? AND (path = ? OR path LIKE ?)
         ORDER BY CASE WHEN path = ? THEN 0 ELSE 1 END, path ASC
-    """, (u["base_folder"], f"{u['base_folder']}/%", u["base_folder"]))
+    """, (CHANNEL_ID, u["base_folder"], f"{u['base_folder']}/%", u["base_folder"]))
     user_folders = c.fetchall()
 
     c.execute("""
         SELECT folder, COUNT(*), COALESCE(SUM(size), 0) FROM files 
-        WHERE folder = ? OR folder LIKE ? 
+        WHERE channel_id = ? AND (folder = ? OR folder LIKE ?)
         GROUP BY folder
-    """, (u["base_folder"], f"{u['base_folder']}/%"))
+    """, (CHANNEL_ID, u["base_folder"], f"{u['base_folder']}/%"))
     counts_map = {r[0]: (r[1], r[2]) for r in c.fetchall()}
     conn.close()
 
@@ -1146,8 +1256,18 @@ async def execute_channel_clone(session: CloneSession, user: dict):
                         conn = connect_db()
                         c = conn.cursor()
                         c.execute(
-                            "INSERT INTO files (message_id, name, size, mime_type, folder, share_token, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            (chan_msg.id, file_name, file_size, mime_type, target_folder, share_token, user["user_id"])
+                            """
+                            INSERT INTO files
+                                (message_id, name, size, mime_type, folder, share_token,
+                                 user_id, caption, channel_id, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(channel_id, message_id) DO NOTHING
+                            """,
+                            (
+                                chan_msg.id, file_name, file_size, mime_type, target_folder,
+                                share_token, user["user_id"], chan_msg.caption or "",
+                                CHANNEL_ID, chan_msg.date.isoformat(),
+                            )
                         )
                         conn.commit()
                         conn.close()
@@ -1448,7 +1568,11 @@ async def bot_text_router(client: Client, message: Message):
             return
 
         fid = row[0]
-        c.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE folder = ? OR folder LIKE ?", (target_path, target_path + "/%"))
+        c.execute(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files "
+            "WHERE channel_id = ? AND (folder = ? OR folder LIKE ?)",
+            (CHANNEL_ID, target_path, target_path + "/%"),
+        )
         cnt, sz = c.fetchone()
         conn.close()
 
@@ -1518,7 +1642,11 @@ async def bot_text_router(client: Client, message: Message):
         rel_active = get_relative_folder_name(u["active_folder"], u["base_folder"])
         conn = connect_db()
         c = conn.cursor()
-        c.execute("SELECT name, size, share_token, message_id FROM files WHERE folder = ? ORDER BY id DESC LIMIT 15", (u["active_folder"],))
+        c.execute(
+            "SELECT name, size, share_token, message_id FROM files "
+            "WHERE channel_id = ? AND folder = ? ORDER BY id DESC LIMIT 15",
+            (CHANNEL_ID, u["active_folder"]),
+        )
         files = c.fetchall()
         conn.close()
 
@@ -1761,7 +1889,11 @@ async def bot_callback_router(client: Client, query: CallbackQuery):
             await query.answer("Aap sirf apna subfolder delete kar sakte hain!", show_alert=True)
             return
 
-        c.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE folder = ? OR folder LIKE ?", (fpath, fpath + "/%"))
+        c.execute(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files "
+            "WHERE channel_id = ? AND (folder = ? OR folder LIKE ?)",
+            (CHANNEL_ID, fpath, fpath + "/%"),
+        )
         cnt, sz = c.fetchone()
         conn.close()
 
@@ -2046,8 +2178,17 @@ async def process_single_job(job: dict):
     conn = connect_db()
     c = conn.cursor()
     c.execute(
-        "INSERT INTO files (message_id, name, size, mime_type, folder, share_token, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (chan_msg.id, file_name, file_size, mime_type, target_folder, share_token, u["user_id"])
+        """
+        INSERT INTO files
+            (message_id, name, size, mime_type, folder, share_token, user_id,
+             caption, channel_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(channel_id, message_id) DO NOTHING
+        """,
+        (
+            chan_msg.id, file_name, file_size, mime_type, target_folder, share_token,
+            u["user_id"], chan_msg.caption or "", CHANNEL_ID, chan_msg.date.isoformat(),
+        )
     )
     conn.commit()
     conn.close()
@@ -2152,8 +2293,18 @@ async def process_batch_job(job: dict):
                 conn = connect_db()
                 c = conn.cursor()
                 c.execute(
-                    "INSERT INTO files (message_id, name, size, mime_type, folder, share_token, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (chan_msg.id, file_name, file_size, mime_type, item_folder, share_token, u["user_id"])
+                    """
+                    INSERT INTO files
+                        (message_id, name, size, mime_type, folder, share_token, user_id,
+                         caption, channel_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id, message_id) DO NOTHING
+                    """,
+                    (
+                        chan_msg.id, file_name, file_size, mime_type, item_folder,
+                        share_token, u["user_id"], chan_msg.caption or "", CHANNEL_ID,
+                        chan_msg.date.isoformat(),
+                    )
                 )
                 conn.commit()
                 conn.close()
@@ -2219,35 +2370,174 @@ async def process_batch_job(job: dict):
         await reply_text_safe(first_message, final_card, reply_markup=keyboard, disable_preview=True)
 
 def verify_auth(password: str):
-    if password != ADMIN_PASS:
+    if not ADMIN_PASS:
+        raise HTTPException(status_code=503, detail="Admin password is not configured")
+    if not secrets.compare_digest(password, ADMIN_PASS):
         raise HTTPException(status_code=401, detail="Invalid Admin Password")
+
+SYNC_PAGE_SIZE = 100
+sync_start_lock = asyncio.Lock()
+sync_state = {
+    "running": False,
+    "status": "idle",
+    "scanned": 0,
+    "imported": 0,
+    "skipped": 0,
+    "failed": 0,
+    "current_message_id": None,
+    "error": None,
+}
+
+async def synchronize_channel_history():
+    sync_state.update({
+        "running": True,
+        "status": "running",
+        "scanned": 0,
+        "imported": 0,
+        "skipped": 0,
+        "failed": 0,
+        "current_message_id": None,
+        "error": None,
+    })
+    offset_id = 0
+    try:
+        while True:
+            page = [
+                message
+                async for message in bot.get_chat_history(
+                    CHANNEL_ID,
+                    limit=SYNC_PAGE_SIZE,
+                    offset_id=offset_id,
+                )
+            ]
+            if not page:
+                break
+
+            oldest_id = min(int(message.id) for message in page)
+            page_imported = 0
+            page_skipped = 0
+            page_failed = 0
+            conn = connect_db()
+            try:
+                cursor = conn.cursor()
+                for message in page:
+                    sync_state["scanned"] += 1
+                    sync_state["current_message_id"] = int(message.id)
+                    try:
+                        metadata = channel_message_file(message)
+                    except Exception as exc:
+                        page_failed += 1
+                        print(
+                            "[channel_sync] Message "
+                            f"{message.id} metadata failed: {type(exc).__name__}"
+                        )
+                        continue
+                    if metadata is None:
+                        page_skipped += 1
+                        continue
+                    try:
+                        cursor.execute(
+                            """
+                            INSERT INTO files
+                                (message_id, name, size, mime_type, folder, caption,
+                                 channel_id, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+                            ON CONFLICT(channel_id, message_id) DO NOTHING
+                            """,
+                            (
+                                metadata["message_id"],
+                                metadata["name"],
+                                metadata["size"],
+                                metadata["mime_type"],
+                                metadata["folder"],
+                                metadata["caption"],
+                                CHANNEL_ID,
+                                metadata["created_at"],
+                            ),
+                        )
+                        if cursor.rowcount:
+                            page_imported += 1
+                        else:
+                            page_skipped += 1
+                    except Exception as exc:
+                        page_failed += 1
+                        print(
+                            "[channel_sync] Message "
+                            f"{metadata['message_id']} failed: {type(exc).__name__}"
+                        )
+                conn.commit()
+            finally:
+                conn.close()
+
+            sync_state["imported"] += page_imported
+            sync_state["skipped"] += page_skipped
+            sync_state["failed"] += page_failed
+            if oldest_id <= offset_id or len(page) < SYNC_PAGE_SIZE:
+                break
+            offset_id = oldest_id
+
+        sync_state["status"] = "completed"
+    except Exception as exc:
+        sync_state["status"] = "failed"
+        sync_state["error"] = "Unable to read or save channel history."
+        print(f"[channel_sync] Sync failed: {type(exc).__name__}")
+    finally:
+        sync_state["running"] = False
+
+@app.post("/api/sync")
+async def start_channel_sync(x_auth: str = Header("")):
+    verify_auth(x_auth)
+    if CHANNEL_ID == 0:
+        raise HTTPException(status_code=503, detail="CHANNEL_ID is not configured")
+    async with sync_start_lock:
+        if sync_state["running"]:
+            return dict(sync_state)
+        sync_state.update({
+            "running": True,
+            "status": "running",
+            "scanned": 0,
+            "imported": 0,
+            "skipped": 0,
+            "failed": 0,
+            "current_message_id": None,
+            "error": None,
+        })
+        asyncio.create_task(synchronize_channel_history())
+        return dict(sync_state)
+
+@app.get("/api/sync/status")
+async def get_channel_sync_status(x_auth: str = Header("")):
+    verify_auth(x_auth)
+    return dict(sync_state)
 
 @app.api_route("/api/files", methods=["GET", "HEAD"])
 async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = Header("")):
-    # Public read access allowed for viewing courses and library materials
     conn = connect_db()
     c = conn.cursor()
     
-    # Exact files in this folder or all files if requested
     if all_files or folder in ("all", "*"):
-        c.execute("SELECT * FROM files ORDER BY id DESC")
+        c.execute(
+            "SELECT * FROM files WHERE channel_id = ? ORDER BY id DESC",
+            (CHANNEL_ID,),
+        )
     else:
-        c.execute("SELECT * FROM files WHERE folder = ? ORDER BY id DESC", (folder,))
+        c.execute(
+            "SELECT * FROM files WHERE channel_id = ? AND folder = ? ORDER BY id DESC",
+            (CHANNEL_ID, folder),
+        )
     rows = [dict(r) for r in c.fetchall()]
     
-    # Extract all unique folders from both files and folders table
     c.execute("""
         SELECT DISTINCT folder FROM (
-            SELECT folder FROM files
+            SELECT folder FROM files WHERE channel_id = ?
             UNION
-            SELECT path as folder FROM folders
+            SELECT path as folder FROM folders WHERE channel_id = ?
         ) WHERE folder IS NOT NULL ORDER BY folder ASC
-    """)
+    """, (CHANNEL_ID, CHANNEL_ID))
     all_folders = [r["folder"] for r in c.fetchall()]
     if "/" not in all_folders:
         all_folders.insert(0, "/")
 
-    # Compute immediate subfolders for current folder
     subfolders = set()
     norm_folder = folder.rstrip("/") + "/"
     for f in all_folders:
@@ -2257,7 +2547,11 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
             if first_part:
                 subfolders.add(norm_folder + first_part)
 
-    c.execute("SELECT COUNT(*) as total_files, COALESCE(SUM(size), 0) as total_size FROM files")
+    c.execute(
+        "SELECT COUNT(*) as total_files, COALESCE(SUM(size), 0) as total_size "
+        "FROM files WHERE channel_id = ?",
+        (CHANNEL_ID,),
+    )
     stats = dict(c.fetchone())
     conn.close()
 
@@ -2267,7 +2561,6 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
         subfolders_meta.append({
             "path": sf,
             "name": sf.split("/")[-1],
-            "share_token": get_folder_share_token(sf)
         })
 
     return {
@@ -2276,9 +2569,8 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
         "subfolders": sorted_subfolders,
         "subfolders_meta": subfolders_meta,
         "stats": stats,
-        "folder_token": get_folder_share_token(folder),
         "base_path": folder,
-        "folder_name": folder.split("/")[-1] if folder != "/" else "PWX Study Library"
+        "folder_name": folder.split("/")[-1] if folder != "/" else "My Drive"
     }
 
 @app.get("/api/folders/share-token")
@@ -2300,61 +2592,14 @@ async def regenerate_folder_token_api(request: Request, x_auth: str = Header("")
     conn.close()
     return {"path": path, "share_token": new_token, "share_url": f"/share/{new_token}"}
 
-@app.api_route("/api/batches", methods=["GET", "HEAD"])
-async def get_batches_api():
-    conn = connect_db()
-    c = conn.cursor()
-    c.execute("""
-        SELECT f.path, f.share_token, 
-               (SELECT count(*) FROM files WHERE folder = f.path OR folder LIKE f.path || '/%') as file_count,
-               (SELECT count(*) FROM files WHERE (folder = f.path OR folder LIKE f.path || '/%') AND mime_type LIKE 'video/%') as video_count,
-               (SELECT count(*) FROM files WHERE (folder = f.path OR folder LIKE f.path || '/%') AND mime_type NOT LIKE 'video/%') as note_count
-        FROM folders f
-    """)
-    all_f = [dict(r) for r in c.fetchall() if r["file_count"] > 0]
-    conn.close()
-
-    excluded_paths = {'/', '/Code', '/Code/tg-drive', '/Code/tg-drive/templates', '/@gouravpwx', '/@gouravpwx/PW'}
-    excluded_names = {'Physics', 'Chemistry', 'Mathematics', 'Tests & Guidance'}
-
-    batches = []
-    for f in all_f:
-        p = f["path"]
-        name = p.split("/")[-1]
-        if p in excluded_paths or name in excluded_names:
-            continue
-        parts = [part for part in p.split("/") if part]
-        if len(parts) > 2 and parts[1] == "Lakshya_JEE_2026":
-            continue
-        
-        clean_name = name.replace("_", " ")
-        batches.append({
-            "id": f["share_token"],
-            "name": clean_name,
-            "path": p,
-            "share_token": f["share_token"],
-            "file_count": f["file_count"],
-            "video_count": f["video_count"],
-            "note_count": f["note_count"],
-            "url": f"/share/{f['share_token']}"
-        })
-
-    def batch_sort_key(b):
-        p = b["path"]
-        if "Lakshya_JEE_2026" in p:
-            return (0, -b["file_count"])
-        if "Prayas_JEE_2026" in p:
-            return (1, -b["file_count"])
-        return (2, -b["file_count"])
-
-    batches.sort(key=batch_sort_key)
-    return batches
-
 @app.api_route("/api/share/{token}", methods=["GET", "HEAD"])
 async def get_shared_folder_files(token: str, subfolder: str = "", all_files: bool = False):
     conn = connect_db()
     c = conn.cursor()
-    c.execute("SELECT path FROM folders WHERE share_token = ?", (token,))
+    c.execute(
+        "SELECT path FROM folders WHERE share_token = ? AND channel_id = ?",
+        (token, CHANNEL_ID),
+    )
     row = c.fetchone()
     if not row:
         conn.close()
@@ -2375,29 +2620,50 @@ async def get_shared_folder_files(token: str, subfolder: str = "", all_files: bo
     # Files query
     if all_files:
         if base_path == "/":
-            c.execute("SELECT * FROM files ORDER BY id DESC")
+            c.execute(
+                "SELECT * FROM files WHERE channel_id = ? ORDER BY id DESC",
+                (CHANNEL_ID,),
+            )
         else:
-            c.execute("SELECT * FROM files WHERE folder = ? OR folder LIKE ? ORDER BY id DESC", 
-                      (base_path, base_path.rstrip("/") + "/%"))
+            c.execute(
+                "SELECT * FROM files WHERE channel_id = ? AND "
+                "(folder = ? OR folder LIKE ?) ORDER BY id DESC",
+                (CHANNEL_ID, base_path, base_path.rstrip("/") + "/%"),
+            )
     else:
-        c.execute("SELECT * FROM files WHERE folder = ? ORDER BY id DESC", (target_folder,))
+        c.execute(
+            "SELECT * FROM files WHERE channel_id = ? AND folder = ? ORDER BY id DESC",
+            (CHANNEL_ID, target_folder),
+        )
     
     files = [dict(r) for r in c.fetchall()]
 
     # Extract all folders under base_path to build subfolders list
     if base_path == "/":
-        c.execute("SELECT DISTINCT folder FROM files")
+        c.execute(
+            "SELECT DISTINCT folder FROM files WHERE channel_id = ?",
+            (CHANNEL_ID,),
+        )
     else:
-        c.execute("SELECT DISTINCT folder FROM files WHERE folder = ? OR folder LIKE ?", 
-                  (base_path, base_path.rstrip("/") + "/%"))
+        c.execute(
+            "SELECT DISTINCT folder FROM files WHERE channel_id = ? AND "
+            "(folder = ? OR folder LIKE ?)",
+            (CHANNEL_ID, base_path, base_path.rstrip("/") + "/%"),
+        )
     existing_folders = [r["folder"] for r in c.fetchall()]
 
     # Also folders table
     if base_path == "/":
-        c.execute("SELECT path FROM folders")
+        c.execute(
+            "SELECT path FROM folders WHERE channel_id = ?",
+            (CHANNEL_ID,),
+        )
     else:
-        c.execute("SELECT path FROM folders WHERE path = ? OR path LIKE ?",
-                  (base_path, base_path.rstrip("/") + "/%"))
+        c.execute(
+            "SELECT path FROM folders WHERE channel_id = ? AND "
+            "(path = ? OR path LIKE ?)",
+            (CHANNEL_ID, base_path, base_path.rstrip("/") + "/%"),
+        )
     for r in c.fetchall():
         if r["path"] not in existing_folders:
             existing_folders.append(r["path"])
@@ -2414,10 +2680,17 @@ async def get_shared_folder_files(token: str, subfolder: str = "", all_files: bo
 
     # Calculate folder stats
     if base_path == "/":
-        c.execute("SELECT COUNT(*) as total_files, COALESCE(SUM(size), 0) as total_size FROM files")
+        c.execute(
+            "SELECT COUNT(*) as total_files, COALESCE(SUM(size), 0) as total_size "
+            "FROM files WHERE channel_id = ?",
+            (CHANNEL_ID,),
+        )
     else:
-        c.execute("SELECT COUNT(*) as total_files, COALESCE(SUM(size), 0) as total_size FROM files WHERE folder = ? OR folder LIKE ?",
-                  (base_path, base_path.rstrip("/") + "/%"))
+        c.execute(
+            "SELECT COUNT(*) as total_files, COALESCE(SUM(size), 0) as total_size "
+            "FROM files WHERE channel_id = ? AND (folder = ? OR folder LIKE ?)",
+            (CHANNEL_ID, base_path, base_path.rstrip("/") + "/%"),
+        )
     stats = dict(c.fetchone())
     conn.close()
 
@@ -2453,8 +2726,14 @@ async def create_folder(request: Request, x_auth: str = Header("")):
     
     conn = connect_db()
     c = conn.cursor()
-    c.execute("CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
-    c.execute("INSERT OR IGNORE INTO folders (path) VALUES (?)", (path,))
+    c.execute(
+        """
+        INSERT INTO folders (path, channel_id)
+        VALUES (?, ?)
+        ON CONFLICT(path) DO UPDATE SET channel_id = excluded.channel_id
+        """,
+        (path, CHANNEL_ID),
+    )
     conn.commit()
     conn.close()
     return {"status": "ok", "path": path}
@@ -2506,8 +2785,17 @@ async def upload_file(
     conn = connect_db()
     c = conn.cursor()
     c.execute(
-        "INSERT INTO files (message_id, name, size, mime_type, folder, share_token) VALUES (?, ?, ?, ?, ?, ?)",
-        (msg.id, file.filename, file_size, mime_type, folder, share_token)
+        """
+        INSERT INTO files
+            (message_id, name, size, mime_type, folder, share_token, caption,
+             channel_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(channel_id, message_id) DO NOTHING
+        """,
+        (
+            msg.id, file.filename, file_size, mime_type, folder, share_token,
+            msg.caption or "", CHANNEL_ID, msg.date.isoformat(),
+        )
     )
     conn.commit()
     conn.close()
@@ -2611,8 +2899,17 @@ async def upload_chunk(
         conn = connect_db()
         c = conn.cursor()
         c.execute(
-            "INSERT INTO files (message_id, name, size, mime_type, folder, share_token) VALUES (?, ?, ?, ?, ?, ?)",
-            (msg.id, clean_name, actual_file_size, mime_type, folder, share_token)
+            """
+            INSERT INTO files
+                (message_id, name, size, mime_type, folder, share_token, caption,
+                 channel_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(channel_id, message_id) DO NOTHING
+            """,
+            (
+                msg.id, clean_name, actual_file_size, mime_type, folder, share_token,
+                msg.caption or "", CHANNEL_ID, msg.date.isoformat(),
+            )
         )
         conn.commit()
         conn.close()
@@ -2652,7 +2949,10 @@ async def delete_file(file_id: int, x_auth: str = Header("")):
     verify_auth(x_auth)
     conn = connect_db()
     c = conn.cursor()
-    c.execute("SELECT message_id FROM files WHERE id = ?", (file_id,))
+    c.execute(
+        "SELECT message_id FROM files WHERE id = ? AND channel_id = ?",
+        (file_id, CHANNEL_ID),
+    )
     row = c.fetchone()
     if not row:
         conn.close()
@@ -2663,7 +2963,10 @@ async def delete_file(file_id: int, x_auth: str = Header("")):
     except Exception:
         pass
 
-    c.execute("DELETE FROM files WHERE id = ?", (file_id,))
+    c.execute(
+        "DELETE FROM files WHERE id = ? AND channel_id = ?",
+        (file_id, CHANNEL_ID),
+    )
     conn.commit()
     conn.close()
     return {"status": "deleted"}
@@ -2680,14 +2983,20 @@ async def batch_delete_files(request: Request, x_auth: str = Header("")):
     c = conn.cursor()
     deleted = 0
     for fid in file_ids:
-        c.execute("SELECT message_id FROM files WHERE id = ?", (fid,))
+        c.execute(
+            "SELECT message_id FROM files WHERE id = ? AND channel_id = ?",
+            (fid, CHANNEL_ID),
+        )
         row = c.fetchone()
         if row:
             try:
                 await bot.delete_messages(CHANNEL_ID, row[0])
             except Exception:
                 pass
-            c.execute("DELETE FROM files WHERE id = ?", (fid,))
+            c.execute(
+                "DELETE FROM files WHERE id = ? AND channel_id = ?",
+                (fid, CHANNEL_ID),
+            )
             deleted += 1
     conn.commit()
     conn.close()
@@ -2695,29 +3004,34 @@ async def batch_delete_files(request: Request, x_auth: str = Header("")):
 
 @app.api_route("/dl/{message_id}", methods=["GET", "HEAD"], operation_id="dl_file_by_id")
 @app.api_route("/dl/{message_id}/{filename:path}", methods=["GET", "HEAD"], operation_id="dl_file_by_id_name")
-async def dl_file(message_id: int, request: Request, filename: str = "", token: str = "", key: str = ""):
-    return await stream_file(message_id=message_id, request=request, filename=filename, token=token, key=key, dl=1)
+async def dl_file(message_id: int, request: Request, filename: str = ""):
+    return await stream_file(message_id=message_id, request=request, filename=filename, dl=1)
 
 @app.api_route("/stream/{message_id}", methods=["GET", "HEAD"], operation_id="stream_file_by_id")
 @app.api_route("/stream/{message_id}/{filename:path}", methods=["GET", "HEAD"], operation_id="stream_file_by_id_name")
-async def stream_file(message_id: int, request: Request, filename: str = "", token: str = "", key: str = "", dl: int = 0):
-    if key != ADMIN_PASS:
-        conn = connect_db()
-        c = conn.cursor()
-        c.execute("SELECT share_token FROM files WHERE message_id = ?", (message_id,))
-        row = c.fetchone()
-        conn.close()
-        if not row or not token or row[0] != token:
-            raise HTTPException(status_code=401, detail="Unauthorized or invalid share token")
+async def stream_file(message_id: int, request: Request, filename: str = "", dl: int = 0):
+    conn = connect_db()
+    c = conn.cursor()
+    c.execute(
+        "SELECT id, name, size, mime_type FROM files "
+        "WHERE message_id = ? AND channel_id = ?",
+        (message_id, CHANNEL_ID),
+    )
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="File not found")
 
     msg = await bot.get_messages(CHANNEL_ID, message_id)
     if not msg or not msg.media:
         raise HTTPException(status_code=404, detail="Media not found on Telegram")
 
     media = getattr(msg, msg.media.value)
-    file_size = media.file_size
-    file_name = filename or getattr(media, "file_name", f"file_{message_id}")
-    mime_type = getattr(media, "mime_type", None)
+    if isinstance(media, (list, tuple)):
+        media = media[-1]
+    file_size = getattr(media, "file_size", None) or row["size"]
+    file_name = filename or getattr(media, "file_name", None) or row["name"]
+    mime_type = getattr(media, "mime_type", None) or row["mime_type"]
 
     guessed_type, _ = mimetypes.guess_type(file_name)
     if guessed_type:
@@ -2819,654 +3133,79 @@ async def stream_file(message_id: int, request: Request, filename: str = "", tok
         headers=headers
     )
 
-HTML_UI = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Cloud Drive</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<style>
-  :root {
-    --bg-app: #f8fafc;
-    --bg-surface: #ffffff;
-    --bg-subtle: #f1f5f9;
-    --bg-hover: #f8fafc;
-    --border: #e2e8f0;
-    --border-strong: #cbd5e1;
-    --text-main: #0f172a;
-    --text-secondary: #475569;
-    --text-muted: #64748b;
-    --primary: #2563eb;
-    --primary-hover: #1d4ed8;
-    --primary-light: #eff6ff;
-    --danger: #dc2626;
-    --danger-light: #fef2f2;
-    --shadow-sm: 0 1px 2px 0 rgba(15, 23, 42, 0.04);
-    --shadow-md: 0 4px 6px -1px rgba(15, 23, 42, 0.07), 0 2px 4px -2px rgba(15, 23, 42, 0.05);
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
-  body { background: var(--bg-app); color: var(--text-main); display: flex; height: 100vh; overflow: hidden; }
-
-  svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; fill: none; flex-shrink: 0; }
-
-  .sidebar { width: 260px; background: var(--bg-surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; justify-content: space-between; padding: 20px 16px; flex-shrink: 0; z-index: 50; transition: transform 0.25s ease; }
-  .brand { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 700; color: var(--text-main); padding: 4px 8px 20px; border-bottom: 1px solid var(--border); }
-  .brand-icon { width: 32px; height: 32px; border-radius: 8px; background: var(--primary); color: #fff; display: flex; align-items: center; justify-content: center; }
-
-  .nav-section { margin-top: 20px; flex: 1; overflow-y: auto; }
-  .nav-header { display: flex; justify-content: space-between; align-items: center; padding: 0 8px; margin-bottom: 8px; }
-  .nav-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); }
-  .btn-new-folder { display: inline-flex; align-items: center; gap: 4px; background: var(--primary-light); color: var(--primary); border: none; padding: 4px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
-  .btn-new-folder:hover { background: #dbeafe; }
-
-  .folder-list { list-style: none; display: flex; flex-direction: column; gap: 2px; }
-  .folder-item { padding: 9px 10px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 10px; font-size: 13.5px; font-weight: 500; color: var(--text-secondary); transition: all 0.15s; }
-  .folder-item:hover { background: var(--bg-subtle); color: var(--text-main); }
-  .folder-item.active { background: var(--primary-light); color: var(--primary); font-weight: 600; }
-
-  .storage-card { background: var(--bg-subtle); border: 1px solid var(--border); padding: 14px; border-radius: 10px; }
-  .storage-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; font-weight: 500; color: var(--text-secondary); }
-  .badge { font-size: 10px; font-weight: 700; text-transform: uppercase; background: #dcfce7; color: #15803d; padding: 2px 7px; border-radius: 99px; }
-  .storage-val { font-size: 14px; font-weight: 700; color: var(--text-main); }
-
-  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
-  .topbar { height: 64px; background: var(--bg-surface); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; padding: 0 24px; gap: 16px; flex-shrink: 0; }
-  .topbar-left { display: flex; align-items: center; gap: 12px; flex: 1; max-width: 460px; }
-  .menu-btn { display: none; background: none; border: 1px solid var(--border); border-radius: 8px; padding: 7px; color: var(--text-secondary); cursor: pointer; }
-
-  .search-wrap { position: relative; flex: 1; }
-  .search-wrap svg { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--text-muted); width: 16px; height: 16px; }
-  .search-input { width: 100%; background: var(--bg-app); border: 1px solid var(--border); color: var(--text-main); padding: 8px 12px 8px 36px; border-radius: 8px; font-size: 13.5px; outline: none; }
-  .search-input:focus { background: var(--bg-surface); border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1); }
-
-  .topbar-right { display: flex; align-items: center; gap: 10px; }
-  .auth-wrap { position: relative; display: flex; align-items: center; }
-  .auth-wrap svg { position: absolute; left: 10px; color: var(--text-muted); width: 15px; height: 15px; }
-  .pass-input { background: var(--bg-app); border: 1px solid var(--border); color: var(--text-main); padding: 8px 12px 8px 32px; border-radius: 8px; font-size: 13px; width: 165px; outline: none; }
-
-  .content { flex: 1; padding: 24px; overflow-y: auto; }
-  
-  /* Upload / Folder Dropzone with Folder Picker */
-  .upload-box { background: var(--bg-surface); border: 1.5px dashed var(--border-strong); border-radius: 12px; padding: 20px; margin-bottom: 24px; box-shadow: var(--shadow-sm); }
-  .upload-controls { display: flex; gap: 10px; margin-bottom: 14px; align-items: center; flex-wrap: wrap; }
-  .upload-controls input[type="text"] { flex: 1; background: var(--bg-app); border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; font-size: 13.5px; color: var(--text-main); outline: none; }
-  
-  .dropzone { border: 1.5px dashed var(--border-strong); background: var(--bg-app); border-radius: 10px; padding: 18px; text-align: center; cursor: pointer; transition: all 0.15s; }
-  .dropzone:hover, .dropzone.dragover { border-color: var(--primary); background: var(--primary-light); }
-  .dropzone h4 { font-size: 13.5px; font-weight: 600; color: var(--text-main); margin-bottom: 2px; }
-  .dropzone p { font-size: 12px; color: var(--text-muted); }
-  .progress-wrap { display: none; width: 100%; margin-top: 10px; background: var(--bg-subtle); height: 6px; border-radius: 99px; overflow: hidden; }
-  .progress-bar { height: 100%; width: 0%; background: var(--primary); transition: width 0.2s; }
-
-  .toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; }
-  .breadcrumb { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; color: var(--text-main); }
-  .breadcrumb svg { color: var(--primary); width: 18px; height: 18px; }
-  .view-toggle { display: flex; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px; padding: 2px; }
-  .view-btn { background: none; border: none; padding: 5px 8px; border-radius: 6px; color: var(--text-muted); cursor: pointer; display: flex; align-items: center; }
-  .view-btn.active { background: var(--bg-subtle); color: var(--text-main); }
-
-  /* Subfolders Section */
-  .subfolder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; margin-bottom: 20px; }
-  .subfolder-card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; transition: all 0.15s; }
-  .subfolder-card:hover { border-color: var(--border-strong); background: var(--bg-hover); }
-  .subfolder-left { display: flex; align-items: center; gap: 10px; font-size: 13.5px; font-weight: 600; color: var(--text-main); overflow: hidden; }
-  .subfolder-left svg { color: #f59e0b; width: 20px; height: 20px; }
-
-  /* Files Grid / List */
-  .file-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(235px, 1fr)); gap: 16px; }
-  .card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; justify-content: space-between; box-shadow: var(--shadow-sm); }
-  .card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-md); }
-  .card-top { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 14px; cursor: pointer; }
-  .file-badge { width: 40px; height: 40px; border-radius: 9px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
-  .badge-img { background: #eff6ff; color: #2563eb; }
-  .badge-vid { background: #faf5ff; color: #9333ea; }
-  .badge-aud { background: #fdf2f8; color: #db2777; }
-  .badge-doc { background: #fff7ed; color: #ea580c; }
-  .badge-gen { background: #f1f5f9; color: #475569; }
-  
-  .file-info { overflow: hidden; flex: 1; }
-  .file-title { font-size: 13.5px; font-weight: 600; color: var(--text-main); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 3px; }
-  .file-meta { font-size: 12px; color: var(--text-muted); }
-
-  .card-actions { display: flex; gap: 6px; padding-top: 10px; border-top: 1px solid var(--bg-subtle); }
-  .btn-act { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 5px; background: var(--bg-app); border: 1px solid var(--border); color: var(--text-secondary); padding: 6px 8px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer; text-decoration: none; }
-  .btn-act:hover { background: var(--bg-subtle); color: var(--text-main); }
-  .btn-icon-only { flex: 0 0 32px; padding: 6px; }
-  .btn-del:hover { background: var(--danger-light); color: var(--danger); border-color: #fecaca; }
-
-  .file-list { display: flex; flex-direction: column; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
-  .list-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; border-bottom: 1px solid var(--border); gap: 12px; }
-  .list-row:last-child { border-bottom: none; }
-  .list-row:hover { background: var(--bg-hover); }
-  .list-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; cursor: pointer; }
-  .list-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-
-  .empty-state { grid-column: 1 / -1; text-align: center; padding: 48px 20px; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px; color: var(--text-muted); }
-  .empty-state svg { width: 36px; height: 36px; color: var(--border-strong); margin-bottom: 10px; }
-
-  .modal { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(4px); display: none; align-items: center; justify-content: center; z-index: 100; padding: 20px; }
-  .modal.open { display: flex; }
-  .modal-box { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 14px; max-width: 860px; width: 100%; overflow: hidden; box-shadow: 0 20px 25px -5px rgba(15, 23, 42, 0.15); }
-  .modal-header { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
-  .modal-close { background: var(--bg-subtle); border: none; width: 28px; height: 28px; border-radius: 6px; color: var(--text-secondary); display: flex; align-items: center; justify-content: center; cursor: pointer; }
-  .modal-body { padding: 16px; display: flex; justify-content: center; align-items: center; max-height: 75vh; overflow: auto; background: #0f172a; }
-  .modal-body video, .modal-body img, .modal-body iframe { max-width: 100%; max-height: 68vh; border-radius: 6px; }
-
-  .backdrop { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.4); z-index: 40; }
-  .toast { position: fixed; bottom: 20px; right: 20px; background: var(--text-main); color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 13px; font-weight: 500; display: none; z-index: 200; }
-
-  @media (max-width: 768px) {
-    .sidebar { position: fixed; top: 0; bottom: 0; left: 0; transform: translateX(-100%); }
-    .sidebar.open { transform: translateX(0); }
-    .backdrop.open { display: block; }
-    .menu-btn { display: flex; }
-    .file-grid { grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 12px; }
-    .btn-label { display: none; }
-  }
-</style>
-</head>
-<body>
-
-  <div class="backdrop" id="backdrop" onclick="toggleSidebar()"></div>
-
-  <aside class="sidebar" id="sidebar">
-    <div>
-      <div class="brand">
-        <div class="brand-icon">
-          <svg viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
-        </div>
-        <span>TG Cloud Drive</span>
-      </div>
-      <div class="nav-section">
-        <div class="nav-header">
-          <span class="nav-title">Directories</span>
-          <button class="btn-new-folder" onclick="createNewFolder()">
-            <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            New
-          </button>
-        </div>
-        <ul class="folder-list" id="folderList"></ul>
-      </div>
-    </div>
-
-    <div class="storage-card">
-      <div class="storage-top">
-        <span>Total Stored</span>
-        <span class="badge">Unlimited</span>
-      </div>
-      <div class="storage-val" id="totalStats">0 B • 0 files</div>
-    </div>
-  </aside>
-
-  <main class="main">
-    <header class="topbar">
-      <div class="topbar-left">
-        <button class="menu-btn" onclick="toggleSidebar()">
-          <svg viewBox="0 0 24 24"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
-        </button>
-        <div class="search-wrap">
-          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <input type="text" id="searchInput" class="search-input" placeholder="Search files..." oninput="renderFiles()">
-        </div>
-      </div>
-      <div class="topbar-right">
-        <div class="auth-wrap">
-          <svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <input type="password" id="pass" class="pass-input" placeholder="Admin Password" onchange="savePass()">
-        </div>
-      </div>
-    </header>
-
-    <section class="content">
-      <!-- Upload & Folder Selection Box -->
-      <div class="upload-box">
-        <div class="upload-controls">
-          <input type="text" id="targetFolderInput" value="/" placeholder="Target folder (e.g. /notes/physics)">
-          <input type="file" id="folderInput" hidden webkitdirectory directory multiple onchange="handleFolderUpload(this.files)">
-          <button class="btn-act" style="background:var(--primary); color:#fff; border:none; padding:8px 14px;" onclick="document.getElementById('folderInput').click()">
-            📁 Upload Full Folder
-          </button>
-        </div>
-        
-        <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
-          <input type="file" id="fileInput" hidden multiple onchange="handleFiles(this.files)">
-          <h4 id="dropTitle">Click to upload files or drag and drop into current folder</h4>
-          <p>Supports individual files or complete directory uploads</p>
-          <div class="progress-wrap" id="progressWrap">
-            <div class="progress-bar" id="progressBar"></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="toolbar">
-        <div class="breadcrumb">
-          <svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-          <span id="currentFolderLabel">/</span>
-        </div>
-        <div class="view-toggle">
-          <button class="view-btn active" id="btnGrid" onclick="setView('grid')">
-            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-          </button>
-          <button class="view-btn" id="btnList" onclick="setView('list')">
-            <svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-          </button>
-        </div>
-      </div>
-
-      <!-- Subfolders Grid -->
-      <div class="subfolder-grid" id="subfolderGrid"></div>
-
-      <!-- Files Container -->
-      <div id="fileContainer" class="file-grid"></div>
-    </section>
-  </main>
-
-  <div class="modal" id="previewModal">
-    <div class="modal-box">
-      <div class="modal-header">
-        <h4 id="modalTitle">Preview</h4>
-        <button class="modal-close" onclick="closeModal()">
-          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
-      </div>
-      <div class="modal-body" id="modalBody"></div>
-    </div>
-  </div>
-
-  <div class="toast" id="toast"></div>
-
-<script>
-  let currentFolder = '/';
-  let allFiles = [];
-  let subfoldersList = [];
-  let viewMode = localStorage.getItem('tg_view') || 'grid';
-  const passInput = document.getElementById('pass');
-  passInput.value = localStorage.getItem('tg_pass') || '';
-  document.getElementById('targetFolderInput').value = currentFolder;
-
-  const ICONS = {
-    folder: `<svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
-    image: `<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`,
-    video: `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/></svg>`,
-    audio: `<svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
-    doc: `<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`,
-    file: `<svg viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>`,
-    eye: `<svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
-    download: `<svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
-    link: `<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
-    trash: `<svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`
-  };
-
-  function toggleSidebar() {
-    document.getElementById('sidebar').classList.toggle('open');
-    document.getElementById('backdrop').classList.toggle('open');
-  }
-
-  function showToast(msg) {
-    const t = document.getElementById('toast');
-    t.innerText = msg;
-    t.style.display = 'block';
-    setTimeout(() => t.style.display = 'none', 3000);
-  }
-
-  function savePass() {
-    localStorage.setItem('tg_pass', passInput.value);
-    loadFiles();
-  }
-
-  function setView(mode) {
-    viewMode = mode;
-    localStorage.setItem('tg_view', mode);
-    document.getElementById('btnGrid').classList.toggle('active', mode === 'grid');
-    document.getElementById('btnList').classList.toggle('active', mode === 'list');
-    document.getElementById('fileContainer').className = mode === 'grid' ? 'file-grid' : 'file-list';
-    renderFiles();
-  }
-
-  function formatBytes(b) {
-    if (!b || b === 0) return '0 B';
-    const k = 1024, sizes = ['B', 'KB', 'MB', 'GB', 'TB'], i = Math.floor(Math.log(b) / Math.log(k));
-    return parseFloat((b / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-  }
-
-  function getFileMeta(mime) {
-    if (mime.startsWith('image/')) return { icon: ICONS.image, cls: 'badge-img' };
-    if (mime.startsWith('video/')) return { icon: ICONS.video, cls: 'badge-vid' };
-    if (mime.startsWith('audio/')) return { icon: ICONS.audio, cls: 'badge-aud' };
-    if (mime.includes('pdf') || mime.includes('text')) return { icon: ICONS.doc, cls: 'badge-doc' };
-    return { icon: ICONS.file, cls: 'badge-gen' };
-  }
-
-  function switchFolder(folder) {
-    currentFolder = folder;
-    document.getElementById('currentFolderLabel').innerText = folder;
-    document.getElementById('targetFolderInput').value = folder;
-    if (window.innerWidth <= 768) toggleSidebar();
-    loadFiles();
-  }
-
-  function createNewFolder() {
-    let name = prompt('Enter new directory path (e.g. /notes/physics):');
-    if (!name) return;
-    if (!name.startsWith('/')) name = '/' + name;
-    switchFolder(name);
-  }
-
-  async function loadFiles() {
-    const res = await fetch(`/api/files?folder=${encodeURIComponent(currentFolder)}`, {
-      headers: { 'x-auth': passInput.value }
-    });
-    if (!res.ok) {
-      showToast('Authentication required: Enter Admin Password');
-      return;
-    }
-    const data = await res.json();
-    allFiles = data.files;
-    subfoldersList = data.subfolders;
-
-    document.getElementById('folderList').innerHTML = data.folders.map(f => `
-      <li class="folder-item ${f === currentFolder ? 'active' : ''}" onclick="switchFolder('${f}')">
-        ${ICONS.folder}
-        <span>${f}</span>
-      </li>
-    `).join('');
-
-    document.getElementById('totalStats').innerText = `${formatBytes(data.stats.total_size)} • ${data.stats.total_files} files`;
-    renderSubfolders();
-    setView(viewMode);
-  }
-
-  function renderSubfolders() {
-    const grid = document.getElementById('subfolderGrid');
-    if (subfoldersList.length === 0) {
-      grid.innerHTML = '';
-      return;
-    }
-    grid.innerHTML = subfoldersList.map(sf => {
-      const folderName = sf.split('/').pop();
-      return `
-        <div class="subfolder-card" onclick="switchFolder('${sf}')">
-          <div class="subfolder-left">
-            ${ICONS.folder}
-            <span>${folderName}</span>
-          </div>
-          <svg style="width:14px; height:14px; color:var(--text-muted);" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-        </div>`;
-    }).join('');
-  }
-
-  function renderFiles() {
-    const q = document.getElementById('searchInput').value.toLowerCase();
-    const filtered = allFiles.filter(f => f.name.toLowerCase().includes(q));
-    const container = document.getElementById('fileContainer');
-
-    if (filtered.length === 0 && subfoldersList.length === 0) {
-      container.innerHTML = `
-        <div class="empty-state">
-          ${ICONS.folder}
-          <h4>This folder is empty</h4>
-          <p>Upload files or complete directories using the box above.</p>
-        </div>`;
-      return;
-    } else if (filtered.length === 0) {
-      container.innerHTML = '';
-      return;
-    }
-
-    container.innerHTML = filtered.map(f => {
-      const meta = getFileMeta(f.mime_type);
-      const streamUrl = `/stream/${f.message_id}?token=${encodeURIComponent(f.share_token)}`;
-      const dlUrl = `${streamUrl}&dl=1`;
-      const safeName = f.name.replace(/'/g, "");
-      const dateStr = f.created_at.split(' ')[0];
-
-      if (viewMode === 'list') {
-        return `
-          <div class="list-row">
-            <div class="list-left" onclick="openPreview('${safeName}', '${f.mime_type}', '${streamUrl}')">
-              <div class="file-badge ${meta.cls}">${meta.icon}</div>
-              <div class="file-info">
-                <div class="file-title" title="${f.name}">${f.name}</div>
-                <div class="file-meta">${formatBytes(f.size)} • ${dateStr}</div>
-              </div>
-            </div>
-            <div class="list-right">
-              <button class="btn-act" onclick="openPreview('${safeName}', '${f.mime_type}', '${streamUrl}')">${ICONS.eye} <span class="btn-label">View</span></button>
-              <a class="btn-act" href="${dlUrl}">${ICONS.download} <span class="btn-label">Save</span></a>
-              <button class="btn-act btn-icon-only" onclick="copyLink('${streamUrl}')" title="Copy Link">${ICONS.link}</button>
-              <button class="btn-act btn-icon-only btn-del" onclick="delFile(${f.id})" title="Delete">${ICONS.trash}</button>
-            </div>
-          </div>`;
-      }
-
-      return `
-        <div class="card">
-          <div class="card-top" onclick="openPreview('${safeName}', '${f.mime_type}', '${streamUrl}')">
-            <div class="file-badge ${meta.cls}">${meta.icon}</div>
-            <div class="file-info">
-              <div class="file-title" title="${f.name}">${f.name}</div>
-              <div class="file-meta">${formatBytes(f.size)} • ${dateStr}</div>
-            </div>
-          </div>
-          <div class="card-actions">
-            <button class="btn-act" onclick="openPreview('${safeName}', '${f.mime_type}', '${streamUrl}')">${ICONS.eye} Preview</button>
-            <a class="btn-act" href="${dlUrl}">${ICONS.download} Save</a>
-            <button class="btn-act btn-icon-only" onclick="copyLink('${streamUrl}')" title="Copy Link">${ICONS.link}</button>
-            <button class="btn-act btn-icon-only btn-del" onclick="delFile(${f.id})" title="Delete">${ICONS.trash}</button>
-          </div>
-        </div>`;
-    }).join('');
-  }
-
-  function copyLink(relUrl) {
-    const fullUrl = window.location.origin + relUrl;
-    navigator.clipboard.writeText(fullUrl);
-    showToast('Link copied to clipboard');
-  }
-
-  function openPreview(name, mime, url) {
-    const modal = document.getElementById('previewModal');
-    const body = document.getElementById('modalBody');
-    document.getElementById('modalTitle').innerText = name;
-
-    if (mime.startsWith('video/')) {
-      body.innerHTML = `<video src="${url}" controls autoplay></video>`;
-    } else if (mime.startsWith('image/')) {
-      body.innerHTML = `<img src="${url}" alt="${name}">`;
-    } else if (mime.startsWith('audio/')) {
-      body.innerHTML = `<audio src="${url}" controls autoplay style="width:100%"></audio>`;
-    } else if (mime.includes('pdf')) {
-      body.innerHTML = `<iframe src="${url}" style="width:100%; height:65vh; border:none;"></iframe>`;
-    } else {
-      window.open(url, '_blank');
-      return;
-    }
-    modal.classList.add('open');
-  }
-
-  function closeModal() {
-    const modal = document.getElementById('previewModal');
-    document.getElementById('modalBody').innerHTML = '';
-    modal.classList.remove('open');
-  }
-
-  // Handle Full Directory Folder Upload
-  async function handleFolderUpload(files) {
-    if (!files.length) return;
-    const baseTarget = document.getElementById('targetFolderInput').value.trim() || '/';
-    const wrap = document.getElementById('progressWrap');
-    const bar = document.getElementById('progressBar');
-    const title = document.getElementById('dropTitle');
-
-    wrap.style.display = 'block';
-
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      // webkitRelativePath gives structure like "my-folder/sub/file.png"
-      const relPath = file.webkitRelativePath || file.name;
-      const pathParts = relPath.split('/');
-      pathParts.pop(); // remove file name
-      
-      let targetSub = baseTarget;
-      if (pathParts.length > 0) {
-        targetSub = baseTarget.endsWith('/') ? baseTarget + pathParts.join('/') : baseTarget + '/' + pathParts.join('/');
-      }
-
-      bar.style.width = `${Math.round(((i + 1) / files.length) * 100)}%`;
-      title.innerText = `Uploading folder file (${i + 1}/${files.length}): ${file.name}`;
-
-      await new Promise((resolve) => {
-        const xhr = new XMLHttpRequest();
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('folder', targetSub);
-
-        xhr.onload = () => resolve();
-        xhr.open('POST', '/api/upload');
-        xhr.setRequestHeader('x-auth', passInput.value);
-        xhr.send(formData);
-      });
-    }
-
-    title.innerText = 'Click to upload files or drag and drop into current folder';
-    wrap.style.display = 'none';
-    showToast('Complete folder uploaded successfully!');
-    loadFiles();
-  }
-
-  const dropzone = document.getElementById('dropzone');
-  dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
-  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
-  dropzone.addEventListener('drop', (e) => {
-    e.preventDefault();
-    dropzone.classList.remove('dragover');
-    if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
-  });
-
-  async function handleFiles(files) {
-    const targetSub = document.getElementById('targetFolderInput').value.trim() || currentFolder;
-    const wrap = document.getElementById('progressWrap');
-    const bar = document.getElementById('progressBar');
-    const title = document.getElementById('dropTitle');
-
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      wrap.style.display = 'block';
-      bar.style.width = '0%';
-      title.innerText = `Uploading ${file.name} (${i + 1} of ${files.length})...`;
-
-      await new Promise((resolve) => {
-        const xhr = new XMLHttpRequest();
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('folder', targetSub);
-
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
-            const pct = Math.round((e.loaded / e.total) * 100);
-            bar.style.width = pct + '%';
-            title.innerText = pct === 100 ? `Syncing to Telegram...` : `Uploading ${file.name}: ${pct}%`;
-          }
-        };
-
-        xhr.onload = () => {
-          if (xhr.status === 200) showToast(`Uploaded ${file.name}`);
-          else showToast(`Failed: ${file.name}`);
-          resolve();
-        };
-
-        xhr.open('POST', '/api/upload');
-        xhr.setRequestHeader('x-auth', passInput.value);
-        xhr.send(formData);
-      });
-    }
-
-    title.innerText = 'Click to upload files or drag and drop into current folder';
-    wrap.style.display = 'none';
-    loadFiles();
-  }
-
-  async function delFile(id) {
-    if (!confirm('Delete this file permanently?')) return;
-    await fetch(`/api/files/${id}`, {
-      method: 'DELETE',
-      headers: { 'x-auth': passInput.value }
-    });
-    showToast('File deleted');
-    loadFiles();
-  }
-
-  if (passInput.value) loadFiles();
-</script>
-</body>
-</html>
-"""
-
 DIST_INDEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist", "index.html")
-TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "index.html")
 
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def serve_ui():
     if os.path.exists(DIST_INDEX):
         with open(DIST_INDEX, "r", encoding="utf-8") as f:
             return f.read()
-    if os.path.exists(TEMPLATE_PATH):
-        with open(TEMPLATE_PATH, "r", encoding="utf-8") as f:
-            return f.read()
-    return HTML_UI
+    raise HTTPException(status_code=503, detail="Frontend build is not available")
 
-@app.get("/api/f/{token}")
-async def get_public_file_info(token: str):
+@app.get("/api/files/by-message/{message_id}")
+async def get_file_by_message_id(message_id: int):
     conn = connect_db()
     c = conn.cursor()
-    c.execute("SELECT id, message_id, name, size, mime_type, folder, share_token, created_at FROM files WHERE share_token = ?", (token,))
+    c.execute(
+        """
+        SELECT id, message_id, name, size, mime_type, folder, caption,
+               channel_id, created_at
+        FROM files WHERE message_id = ? AND channel_id = ?
+        """,
+        (message_id, CHANNEL_ID),
+    )
     row = c.fetchone()
     if not row:
         conn.close()
-        raise HTTPException(status_code=404, detail="File not found or link has expired")
+        raise HTTPException(status_code=404, detail="File not found")
     file_data = dict(row)
     folder = file_data.get("folder", "/")
-    folder_token = get_folder_share_token(folder)
     c.execute(
-        "SELECT id, message_id, name, size, mime_type, share_token FROM files WHERE folder = ? ORDER BY id ASC",
-        (folder,)
+        """
+        SELECT id, message_id, name, size, mime_type, folder, created_at
+        FROM files WHERE folder = ? AND channel_id = ? ORDER BY id ASC
+        """,
+        (folder, CHANNEL_ID),
     )
     siblings = [dict(r) for r in c.fetchall()]
     conn.close()
-    file_data["folder_token"] = folder_token
     file_data["siblings"] = siblings
     return file_data
 
-@app.api_route("/share/{token}", methods=["GET", "HEAD"], response_class=HTMLResponse)
-async def serve_share_page(token: str):
+@app.api_route("/watch/{message_id:int}", methods=["GET", "HEAD"], response_class=HTMLResponse)
+async def serve_watch_page(message_id: int):
     return await serve_ui()
 
-@app.api_route("/f/{token}", methods=["GET", "HEAD"], response_class=HTMLResponse)
-@app.api_route("/file/{token}", methods=["GET", "HEAD"], response_class=HTMLResponse)
-@app.api_route("/watch/{token}", methods=["GET", "HEAD"], response_class=HTMLResponse)
-@app.api_route("/v/{token}", methods=["GET", "HEAD"], response_class=HTMLResponse)
-async def serve_file_share_page(token: str):
+@app.api_route("/share/{token}", methods=["GET", "HEAD"])
+async def redirect_shared_folder(token: str):
     conn = connect_db()
     c = conn.cursor()
-    c.execute("SELECT name, mime_type FROM files WHERE share_token = ?", (token,))
+    c.execute(
+        "SELECT path FROM folders WHERE share_token = ? AND channel_id = ?",
+        (token, CHANNEL_ID),
+    )
     row = c.fetchone()
     conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Shared folder not found")
+    folder_path = urllib.parse.quote(row["path"], safe="")
+    return RedirectResponse(url=f"/?folder={folder_path}")
 
-    html_content = await serve_ui()
-    if row:
-        file_name, mime_type = row
-        meta_tags = (
-            f'<meta property="og:title" content="{html.escape(file_name)}">\n'
-            f'<meta property="og:type" content="video.other" />\n'
-            f'<meta property="og:image" content="{BASE_URL}/thumb/f/{token}">\n'
-            f'<meta name="twitter:card" content="summary_large_image">\n'
-            f'<meta name="twitter:title" content="{html.escape(file_name)}">\n'
-            f'<meta name="twitter:image" content="{BASE_URL}/thumb/f/{token}">\n'
-        )
-        html_content = html_content.replace("<head>", f"<head>\n{meta_tags}", 1)
-    return HTMLResponse(content=html_content)
+@app.api_route("/f/{token}", methods=["GET", "HEAD"])
+@app.api_route("/file/{token}", methods=["GET", "HEAD"])
+@app.api_route("/v/{token}", methods=["GET", "HEAD"])
+async def redirect_shared_file(token: str):
+    conn = connect_db()
+    c = conn.cursor()
+    c.execute(
+        "SELECT message_id FROM files WHERE share_token = ? AND channel_id = ?",
+        (token, CHANNEL_ID),
+    )
+    row = c.fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="File not found")
+    return RedirectResponse(url=f"/watch/{row['message_id']}")
 
 if __name__ == "__main__":
     import uvicorn

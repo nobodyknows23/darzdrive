@@ -1,0 +1,243 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { getAdminKey, getFileTypeInfo, formatBytes } from '../utils';
+import Navbar from './DriveNavbar';
+
+function FileCard({ file, onDelete, canManage }) {
+  const type = getFileTypeInfo(file.mime_type, file.name);
+  const downloadUrl = `/stream/${file.message_id}/${encodeURIComponent(file.name)}?dl=1`;
+  const kind = type.isVideo ? 'Video' : type.isAudio ? 'Audio' : type.isImage ? 'Image' : type.isDoc ? 'Document' : 'File';
+
+  return (
+    <article className="flex flex-col gap-3 rounded-2xl border border-white/10 bg-[#111726] p-4">
+      <a href={`/watch/${file.message_id}`} className="min-w-0">
+        <div className="mb-3 flex aspect-video items-center justify-center rounded-xl bg-slate-950 text-sky-400">
+          <span className="text-sm font-bold uppercase tracking-widest">{type.ext}</span>
+        </div>
+        <h2 className="truncate text-sm font-semibold text-slate-100" title={file.name}>{file.name}</h2>
+      </a>
+      <div className="flex items-center justify-between text-xs text-slate-400">
+        <span>{kind} · {formatBytes(file.size)}</span>
+        <span>{file.created_at ? new Date(file.created_at).toLocaleDateString() : ''}</span>
+      </div>
+      {file.caption && <p className="line-clamp-2 text-xs text-slate-500" title={file.caption}>{file.caption}</p>}
+      <div className="mt-auto flex items-center justify-between border-t border-white/5 pt-3">
+        <a href={`/watch/${file.message_id}`} className="text-xs font-semibold text-sky-400 hover:text-sky-300">Preview</a>
+        <div className="flex gap-3">
+          {canManage && (
+            <button type="button" onClick={() => onDelete(file)} className="text-xs text-rose-400 hover:text-rose-300">
+              Delete
+            </button>
+          )}
+          <a href={downloadUrl} className="text-xs font-semibold text-slate-300 hover:text-white">Download</a>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+export default function DrivePage({ searchQuery, setSearchQuery }) {
+  const [data, setData] = useState({ files: [], folders: ['/'], stats: { total_files: 0, total_size: 0 } });
+  const [folder, setFolder] = useState(new URLSearchParams(window.location.search).get('folder') || '/');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [sync, setSync] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const inputRef = useRef(null);
+  const adminKey = getAdminKey();
+
+  const loadFiles = async () => {
+    try {
+      const response = await fetch('/api/files?all_files=true');
+      if (!response.ok) throw new Error('Unable to load drive files.');
+      setData(await response.json());
+      setError('');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { loadFiles(); }, []);
+
+  useEffect(() => {
+    if (!sync?.running) return undefined;
+    const timer = window.setInterval(async () => {
+      try {
+        const response = await fetch('/api/sync/status', { headers: { 'x-auth': getAdminKey() } });
+        if (!response.ok) throw new Error('Unable to read sync progress.');
+        const result = await response.json();
+        setSync(result);
+        if (!result.running) loadFiles();
+      } catch (err) {
+        setSync((previous) => ({ ...previous, error: err.message, running: false, status: 'failed' }));
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [sync?.running]);
+
+  const files = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return data.files.filter((file) => file.folder === folder &&
+      (!query || `${file.name} ${file.caption || ''}`.toLowerCase().includes(query)));
+  }, [data.files, folder, searchQuery]);
+
+  const chooseFolder = (value) => {
+    setFolder(value);
+    const url = new URL(window.location.href);
+    if (value === '/') url.searchParams.delete('folder');
+    else url.searchParams.set('folder', value);
+    window.history.replaceState(null, '', `${url.pathname}${url.search}`);
+  };
+
+  const startSync = async () => {
+    if (!adminKey) {
+      setError('Enter your admin password before starting a channel sync.');
+      return;
+    }
+    try {
+      const response = await fetch('/api/sync', { method: 'POST', headers: { 'x-auth': adminKey } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || 'Unable to start channel sync.');
+      setSync(result);
+      setError('');
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const uploadFiles = async (event) => {
+    const selected = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (!selected.length) return;
+    if (!adminKey) {
+      setError('Enter your admin password before uploading files.');
+      return;
+    }
+    setUploading(true);
+    setError('');
+    try {
+      for (const file of selected) {
+        const body = new FormData();
+        body.append('file', file);
+        body.append('folder', folder);
+        const response = await fetch('/api/upload', {
+          method: 'POST',
+          headers: { 'x-auth': adminKey },
+          body,
+        });
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.detail || `Upload failed for ${file.name}.`);
+        }
+      }
+      await loadFiles();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const createFolder = async () => {
+    if (!adminKey) {
+      setError('Enter your admin password before creating a folder.');
+      return;
+    }
+    const name = window.prompt('New folder name');
+    if (!name?.trim()) return;
+    const path = `${folder === '/' ? '' : folder}/${name.trim()}`.replace(/\/+/g, '/');
+    try {
+      const response = await fetch('/api/folders', {
+        method: 'POST',
+        headers: { 'x-auth': adminKey, 'content-type': 'application/json' },
+        body: JSON.stringify({ path }),
+      });
+      if (!response.ok) {
+        const result = await response.json();
+        throw new Error(result.detail || 'Unable to create folder.');
+      }
+      await loadFiles();
+      chooseFolder(path);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const deleteFile = async (file) => {
+    if (!window.confirm(`Permanently delete "${file.name}" from the Telegram channel?`)) return;
+    try {
+      const response = await fetch(`/api/files/${file.id}`, {
+        method: 'DELETE',
+        headers: { 'x-auth': adminKey },
+      });
+      if (!response.ok) throw new Error('Unable to delete file.');
+      await loadFiles();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#080c14] text-slate-100">
+      <Navbar searchQuery={searchQuery} setSearchQuery={setSearchQuery} />
+      <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+        <section className="mb-7 flex flex-col gap-4 border-b border-white/10 pb-6 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-sky-400">Telegram Channel Storage</p>
+            <h1 className="text-3xl font-bold text-white">My Drive</h1>
+            <p className="mt-2 text-sm text-slate-400">
+              {data.stats.total_files || 0} files · {formatBytes(data.stats.total_size || 0)}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <select
+              value={folder}
+              onChange={(event) => chooseFolder(event.target.value)}
+              className="max-w-56 rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-sm text-slate-200"
+              aria-label="Current folder"
+            >
+              {(data.folders || ['/']).map((path) => <option key={path} value={path}>{path}</option>)}
+            </select>
+            <button onClick={createFolder} className="rounded-xl border border-white/10 bg-slate-800 px-3 py-2 text-sm hover:bg-slate-700">
+              New folder
+            </button>
+            <button onClick={() => inputRef.current?.click()} disabled={uploading} className="rounded-xl bg-sky-500 px-3 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50">
+              {uploading ? 'Uploading…' : 'Upload'}
+            </button>
+            <input ref={inputRef} type="file" multiple hidden onChange={uploadFiles} />
+            <button onClick={startSync} disabled={sync?.running} className="rounded-xl border border-sky-400/40 bg-sky-500/10 px-3 py-2 text-sm font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50">
+              {sync?.running ? 'Syncing…' : 'Sync channel'}
+            </button>
+          </div>
+        </section>
+
+        {sync && (
+          <section className="mb-6 rounded-xl border border-white/10 bg-slate-900/70 p-4 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="capitalize text-slate-100">Sync {sync.status}</strong>
+              <span className="text-slate-300">
+                Scanned {sync.scanned} · Imported {sync.imported} · Skipped {sync.skipped} · Failed {sync.failed}
+              </span>
+            </div>
+            {sync.error && <p className="mt-2 text-rose-300">{sync.error}</p>}
+          </section>
+        )}
+
+        {error && <p role="alert" className="mb-5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">{error}</p>}
+        {loading ? (
+          <p className="py-16 text-center text-slate-400">Loading files…</p>
+        ) : files.length ? (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {files.map((file) => <FileCard key={file.id} file={file} canManage={!!adminKey} onDelete={deleteFile} />)}
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-white/10 bg-[#111726] px-5 py-16 text-center">
+            <h2 className="text-lg font-semibold text-white">This folder is empty</h2>
+            <p className="mt-2 text-sm text-slate-400">Upload files or sync your Telegram channel to populate your drive.</p>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
