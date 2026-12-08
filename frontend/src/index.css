@@ -46,6 +46,24 @@ html[data-theme="light"] [class*="border-white"] {
   border-color: rgb(15 23 42 / 10%) !important;
 }
 
+html[data-theme="light"] [class*="text-sky-100"],
+html[data-theme="light"] [class*="text-sky-200"] {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] [class*="text-rose-200"] {
+  color: #be123c !important;
+}
+
+html[data-theme="light"] [class*="text-violet-200"],
+html[data-theme="light"] [class*="text-violet-300"] {
+  color: #6d28d9 !important;
+}
+
+html[data-theme="light"] .theme-dark-control {
+  color: #fff !important;
+}
+
 /* Custom Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;

@@ -139,7 +139,7 @@ function FileCard({
           : 'border-slate-200/10 bg-slate-900/70 hover:-translate-y-0.5 hover:border-slate-300/20 hover:shadow-xl hover:shadow-black/20'
     } ${listMode ? 'flex items-center gap-4 p-3' : ''}`}>
       {!vaultMode && (
-        <label className="absolute left-3 top-3 z-10 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-slate-950/70 text-white opacity-100 backdrop-blur transition sm:opacity-0 sm:group-hover:opacity-100 has-[:checked]:opacity-100">
+        <label className="theme-dark-control absolute left-3 top-3 z-10 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-slate-950/70 text-white opacity-100 backdrop-blur transition sm:opacity-0 sm:group-hover:opacity-100 has-[:checked]:opacity-100">
           <input
             type="checkbox"
             checked={selected}
@@ -154,7 +154,7 @@ function FileCard({
         <button
           type="button"
           onClick={() => onFavorite(file)}
-          className={`absolute right-3 top-3 z-10 flex h-8 w-8 items-center justify-center rounded-full backdrop-blur transition ${
+          className={`theme-dark-control absolute right-3 top-3 z-10 flex h-8 w-8 items-center justify-center rounded-full backdrop-blur transition ${
             file.is_favorite ? 'bg-rose-500/90 text-white' : 'bg-slate-950/70 text-white opacity-0 group-hover:opacity-100 hover:bg-slate-800'
           }`}
           aria-label={file.is_favorite ? 'Remove from favorites' : 'Add to favorites'}
@@ -195,13 +195,13 @@ function FileCard({
         )}
         {type.isVideo && !missing && (
           <>
-            <span className="absolute inset-0 flex items-center justify-center text-white">
+            <span className="theme-dark-control absolute inset-0 flex items-center justify-center text-white">
               <span className="flex h-11 w-11 items-center justify-center rounded-full border border-white/30 bg-black/35 backdrop-blur">
                 <Play className="ml-0.5 h-5 w-5 fill-current" />
               </span>
             </span>
             {file.duration > 0 && (
-              <span className="absolute bottom-2 right-2 rounded-md bg-black/70 px-2 py-1 text-[10px] font-medium text-white">
+              <span className="theme-dark-control absolute bottom-2 right-2 rounded-md bg-black/70 px-2 py-1 text-[10px] font-medium text-white">
                 {formatTime(file.duration)}
               </span>
             )}
@@ -972,7 +972,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
                     {photos.slice(0, 6).map((file) => (
                       <button key={file.id} type="button" onClick={() => setPreview(file)} className="group relative aspect-square overflow-hidden rounded-2xl bg-slate-900">
                         <img src={`/stream/${file.message_id}`} loading="lazy" alt={file.name} className="h-full w-full object-cover transition duration-500 group-hover:scale-105" />
-                        <span className="absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-3 pb-2 pt-8 text-left text-[10px] text-white">{file.name}</span>
+                        <span className="theme-dark-control absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-3 pb-2 pt-8 text-left text-[10px] text-white">{file.name}</span>
                       </button>
                     ))}
                   </div>
