@@ -9,5 +9,3 @@ services:
       - "${PORT:-3005}:${PORT:-3005}"
     env_file:
       - .env
-    volumes:
-      - ./drive.db:/app/drive.db

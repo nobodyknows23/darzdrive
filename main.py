@@ -3,7 +3,6 @@ import re
 import time
 import secrets
 import shutil
-import sqlite3
 import tempfile
 import mimetypes
 import asyncio
@@ -18,6 +17,7 @@ from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, LinkPreviewOptions, CallbackQuery
 from pyrogram.errors import FloodWait
 from dotenv import load_dotenv
+from database import connect_db, startup_database_error, table_columns
 
 load_dotenv()
 
@@ -52,91 +52,95 @@ def format_size_human(size_bytes: int) -> str:
     return f"{val:.2f} {units[i]}"
 
 def init_db():
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS files (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            message_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            size INTEGER NOT NULL,
-            mime_type TEXT NOT NULL,
-            folder TEXT DEFAULT '/',
-            share_token TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS folders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            path TEXT UNIQUE NOT NULL,
-            share_token TEXT UNIQUE,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    c.execute("INSERT OR IGNORE INTO folders (path) VALUES ('/')")
-    
-    # Check share_token in files
-    c.execute("PRAGMA table_info(files)")
-    cols = [col[1] for col in c.fetchall()]
-    if "share_token" not in cols:
-        c.execute("ALTER TABLE files ADD COLUMN share_token TEXT")
-        c.execute("SELECT id FROM files WHERE share_token IS NULL")
-        for (file_id,) in c.fetchall():
-            c.execute("UPDATE files SET share_token = ? WHERE id = ?", (secrets.token_urlsafe(12), file_id))
+    try:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mime_type TEXT NOT NULL,
+                folder TEXT DEFAULT '/',
+                share_token TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT UNIQUE NOT NULL,
+                share_token TEXT UNIQUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        c.execute("INSERT OR IGNORE INTO folders (path) VALUES ('/')")
 
-    # Check share_token in folders
-    c.execute("PRAGMA table_info(folders)")
-    fcols = [col[1] for col in c.fetchall()]
-    if "share_token" not in fcols:
-        c.execute("ALTER TABLE folders ADD COLUMN share_token TEXT")
+        # Inspect result metadata instead of issuing a PRAGMA over HTTP.
+        file_columns = table_columns(c, "files")
+        if "share_token" not in file_columns:
+            c.execute("ALTER TABLE files ADD COLUMN share_token TEXT")
+            c.execute("SELECT id FROM files WHERE share_token IS NULL")
+            for (file_id,) in c.fetchall():
+                c.execute(
+                    "UPDATE files SET share_token = ? WHERE id = ?",
+                    (secrets.token_urlsafe(12), file_id),
+                )
 
-    # Generate share_token for any folders that lack one
-    c.execute("SELECT id, path FROM folders WHERE share_token IS NULL")
-    for (fid, fpath) in c.fetchall():
-        c.execute("UPDATE folders SET share_token = ? WHERE id = ?", (secrets.token_urlsafe(14), fid))
+        folder_columns = table_columns(c, "folders")
+        if "share_token" not in folder_columns:
+            c.execute("ALTER TABLE folders ADD COLUMN share_token TEXT")
 
-    # Check user_id in files
-    c.execute("PRAGMA table_info(files)")
-    f_cols = [col[1] for col in c.fetchall()]
-    if "user_id" not in f_cols:
-        c.execute("ALTER TABLE files ADD COLUMN user_id INTEGER")
+        c.execute("SELECT id, path FROM folders WHERE share_token IS NULL")
+        for fid, fpath in c.fetchall():
+            c.execute(
+                "UPDATE folders SET share_token = ? WHERE id = ?",
+                (secrets.token_urlsafe(14), fid),
+            )
 
-    # Check user_id in folders
-    c.execute("PRAGMA table_info(folders)")
-    fo_cols = [col[1] for col in c.fetchall()]
-    if "user_id" not in fo_cols:
-        c.execute("ALTER TABLE folders ADD COLUMN user_id INTEGER")
+        if "user_id" not in file_columns:
+            c.execute("ALTER TABLE files ADD COLUMN user_id INTEGER")
+        if "user_id" not in folder_columns:
+            c.execute("ALTER TABLE folders ADD COLUMN user_id INTEGER")
 
-    # User registry table for isolated user folder spaces
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS bot_users (
-            user_id INTEGER PRIMARY KEY,
-            username TEXT,
-            first_name TEXT,
-            base_folder TEXT NOT NULL,
-            active_folder TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS bot_users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                base_folder TEXT NOT NULL,
+                active_folder TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
-    # Ensure all distinct folders from files table exist in folders table
-    c.execute("SELECT DISTINCT folder FROM files WHERE folder IS NOT NULL")
-    for (fld,) in c.fetchall():
-        if fld:
-            c.execute("SELECT id FROM folders WHERE path = ?", (fld,))
-            if not c.fetchone():
-                c.execute("INSERT OR IGNORE INTO folders (path, share_token) VALUES (?, ?)", (fld, secrets.token_urlsafe(14)))
+        c.execute("SELECT DISTINCT folder FROM files WHERE folder IS NOT NULL")
+        for (fld,) in c.fetchall():
+            if fld:
+                c.execute("SELECT id FROM folders WHERE path = ?", (fld,))
+                if not c.fetchone():
+                    c.execute(
+                        "INSERT OR IGNORE INTO folders (path, share_token) VALUES (?, ?)",
+                        (fld, secrets.token_urlsafe(14)),
+                    )
 
-    conn.commit()
-    conn.close()
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception as rollback_error:
+            raise startup_database_error(exc, rollback_error) from None
+        raise startup_database_error(exc) from None
+    finally:
+        conn.close()
 
 init_db()
 
 def get_folder_share_token(path: str, user_id: int | None = None) -> str:
     path = path.rstrip("/") or "/"
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT share_token FROM folders WHERE path = ?", (path,))
     row = c.fetchone()
@@ -457,7 +461,7 @@ async def get_or_create_thumbnail(message_id: int) -> Optional[str]:
 @app.api_route("/thumb/{message_id}", methods=["GET", "HEAD"])
 async def serve_file_thumbnail(message_id: int, request: Request, token: str = "", key: str = ""):
     if key != ADMIN_PASS:
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute("SELECT share_token FROM files WHERE message_id = ?", (message_id,))
         row = c.fetchone()
@@ -477,7 +481,7 @@ async def serve_file_thumbnail(message_id: int, request: Request, token: str = "
 
 @app.api_route("/thumb/f/{token}", methods=["GET", "HEAD"])
 async def serve_file_thumbnail_by_token(token: str):
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT message_id FROM files WHERE share_token = ?", (token,))
     row = c.fetchone()
@@ -552,8 +556,7 @@ def get_or_create_bot_user(user) -> dict:
     username = getattr(user, "username", "") or ""
     first_name = getattr(user, "first_name", "") or ""
 
-    conn = sqlite3.connect("drive.db")
-    conn.row_factory = sqlite3.Row
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT * FROM bot_users WHERE user_id = ?", (user_id,))
     row = c.fetchone()
@@ -603,7 +606,7 @@ def get_or_create_bot_user(user) -> dict:
     }
 
 def set_user_active_folder(user_id: int, folder_path: str):
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("UPDATE bot_users SET active_folder = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?", (folder_path, user_id))
     conn.commit()
@@ -662,7 +665,7 @@ async def perform_delete_folder(folder_path: str, user_id: int | None = None) ->
     if folder_path == "/":
         return False, "Cannot delete root directory", 0
 
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
 
     # If user_id is provided, enforce security check
@@ -696,7 +699,7 @@ async def perform_delete_folder(folder_path: str, user_id: int | None = None) ->
     return True, "Success", len(files_to_del)
 
 async def build_folders_view(u: dict):
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("""
         SELECT id, path, share_token FROM folders 
@@ -1140,7 +1143,7 @@ async def execute_channel_clone(session: CloneSession, user: dict):
                 if chan_msg:
                     share_token = secrets.token_urlsafe(12)
                     try:
-                        conn = sqlite3.connect("drive.db")
+                        conn = connect_db()
                         c = conn.cursor()
                         c.execute(
                             "INSERT INTO files (message_id, name, size, mime_type, folder, share_token, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1431,7 +1434,7 @@ async def bot_text_router(client: Client, message: Message):
             await reply_text_safe(message, "⛔ **Aap apna main root folder delete nahi kar sakte.**")
             return
 
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute("SELECT id FROM folders WHERE path = ?", (target_path,))
         row = c.fetchone()
@@ -1513,7 +1516,7 @@ async def bot_text_router(client: Client, message: Message):
     # 7. /files or /status
     if text.lower() in ("/files", "/status"):
         rel_active = get_relative_folder_name(u["active_folder"], u["base_folder"])
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute("SELECT name, size, share_token, message_id FROM files WHERE folder = ? ORDER BY id DESC LIMIT 15", (u["active_folder"],))
         files = c.fetchall()
@@ -1571,7 +1574,7 @@ async def bot_text_router(client: Client, message: Message):
                         break
 
             if target_token:
-                conn = sqlite3.connect("drive.db")
+                conn = connect_db()
                 c = conn.cursor()
                 c.execute("UPDATE files SET folder = ? WHERE share_token = ?", (target_path, target_token))
                 c.execute("SELECT name FROM files WHERE share_token = ?", (target_token,))
@@ -1638,7 +1641,7 @@ async def bot_callback_router(client: Client, query: CallbackQuery):
             fid = int(fid_str)
         except ValueError:
             return
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute("SELECT path, share_token FROM folders WHERE id = ?", (fid,))
         row = c.fetchone()
@@ -1675,7 +1678,7 @@ async def bot_callback_router(client: Client, query: CallbackQuery):
             fid = int(fid_str)
         except ValueError:
             return
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute("SELECT path, share_token FROM folders WHERE id = ?", (fid,))
         row = c.fetchone()
@@ -1743,7 +1746,7 @@ async def bot_callback_router(client: Client, query: CallbackQuery):
             fid = int(fid_str)
         except ValueError:
             return
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute("SELECT path FROM folders WHERE id = ?", (fid,))
         row = c.fetchone()
@@ -1786,7 +1789,7 @@ async def bot_callback_router(client: Client, query: CallbackQuery):
             fid = int(fid_str)
         except ValueError:
             return
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute("SELECT path FROM folders WHERE id = ?", (fid,))
         row = c.fetchone()
@@ -2039,8 +2042,8 @@ async def process_single_job(job: dict):
     share_token = secrets.token_urlsafe(12)
     folder_token = get_folder_share_token(target_folder, u["user_id"])
 
-    # Save in SQLite drive.db
-    conn = sqlite3.connect("drive.db")
+    # Save file metadata in Turso
+    conn = connect_db()
     c = conn.cursor()
     c.execute(
         "INSERT INTO files (message_id, name, size, mime_type, folder, share_token, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -2146,7 +2149,7 @@ async def process_batch_job(job: dict):
         if chan_msg:
             share_token = secrets.token_urlsafe(12)
             try:
-                conn = sqlite3.connect("drive.db")
+                conn = connect_db()
                 c = conn.cursor()
                 c.execute(
                     "INSERT INTO files (message_id, name, size, mime_type, folder, share_token, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -2222,8 +2225,7 @@ def verify_auth(password: str):
 @app.api_route("/api/files", methods=["GET", "HEAD"])
 async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = Header("")):
     # Public read access allowed for viewing courses and library materials
-    conn = sqlite3.connect("drive.db")
-    conn.row_factory = sqlite3.Row
+    conn = connect_db()
     c = conn.cursor()
     
     # Exact files in this folder or all files if requested
@@ -2291,7 +2293,7 @@ async def regenerate_folder_token_api(request: Request, x_auth: str = Header("")
     data = await request.json()
     path = data.get("path", "/").rstrip("/") or "/"
     new_token = secrets.token_urlsafe(14)
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("INSERT INTO folders (path, share_token) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET share_token = ?", (path, new_token, new_token))
     conn.commit()
@@ -2300,8 +2302,7 @@ async def regenerate_folder_token_api(request: Request, x_auth: str = Header("")
 
 @app.api_route("/api/batches", methods=["GET", "HEAD"])
 async def get_batches_api():
-    conn = sqlite3.connect("drive.db")
-    conn.row_factory = sqlite3.Row
+    conn = connect_db()
     c = conn.cursor()
     c.execute("""
         SELECT f.path, f.share_token, 
@@ -2351,8 +2352,7 @@ async def get_batches_api():
 
 @app.api_route("/api/share/{token}", methods=["GET", "HEAD"])
 async def get_shared_folder_files(token: str, subfolder: str = "", all_files: bool = False):
-    conn = sqlite3.connect("drive.db")
-    conn.row_factory = sqlite3.Row
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT path FROM folders WHERE share_token = ?", (token,))
     row = c.fetchone()
@@ -2451,7 +2451,7 @@ async def create_folder(request: Request, x_auth: str = Header("")):
         path = "/" + path
     path = path.rstrip("/") or "/"
     
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     c.execute("INSERT OR IGNORE INTO folders (path) VALUES (?)", (path,))
@@ -2503,7 +2503,7 @@ async def upload_file(
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute(
         "INSERT INTO files (message_id, name, size, mime_type, folder, share_token) VALUES (?, ?, ?, ?, ?, ?)",
@@ -2608,7 +2608,7 @@ async def upload_chunk(
         finally:
             shutil.rmtree(upload_dir, ignore_errors=True)
 
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute(
             "INSERT INTO files (message_id, name, size, mime_type, folder, share_token) VALUES (?, ?, ?, ?, ?, ?)",
@@ -2650,7 +2650,7 @@ async def get_chunk_status(upload_id: str, x_auth: str = Header("")):
 @app.delete("/api/files/{file_id}")
 async def delete_file(file_id: int, x_auth: str = Header("")):
     verify_auth(x_auth)
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT message_id FROM files WHERE id = ?", (file_id,))
     row = c.fetchone()
@@ -2676,7 +2676,7 @@ async def batch_delete_files(request: Request, x_auth: str = Header("")):
     if not file_ids:
         return {"status": "ok", "deleted": 0}
 
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     deleted = 0
     for fid in file_ids:
@@ -2702,7 +2702,7 @@ async def dl_file(message_id: int, request: Request, filename: str = "", token: 
 @app.api_route("/stream/{message_id}/{filename:path}", methods=["GET", "HEAD"], operation_id="stream_file_by_id_name")
 async def stream_file(message_id: int, request: Request, filename: str = "", token: str = "", key: str = "", dl: int = 0):
     if key != ADMIN_PASS:
-        conn = sqlite3.connect("drive.db")
+        conn = connect_db()
         c = conn.cursor()
         c.execute("SELECT share_token FROM files WHERE message_id = ?", (message_id,))
         row = c.fetchone()
@@ -3419,8 +3419,7 @@ async def serve_ui():
 
 @app.get("/api/f/{token}")
 async def get_public_file_info(token: str):
-    conn = sqlite3.connect("drive.db")
-    conn.row_factory = sqlite3.Row
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT id, message_id, name, size, mime_type, folder, share_token, created_at FROM files WHERE share_token = ?", (token,))
     row = c.fetchone()
@@ -3449,7 +3448,7 @@ async def serve_share_page(token: str):
 @app.api_route("/watch/{token}", methods=["GET", "HEAD"], response_class=HTMLResponse)
 @app.api_route("/v/{token}", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def serve_file_share_page(token: str):
-    conn = sqlite3.connect("drive.db")
+    conn = connect_db()
     c = conn.cursor()
     c.execute("SELECT name, mime_type FROM files WHERE share_token = ?", (token,))
     row = c.fetchone()

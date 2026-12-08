@@ -94,7 +94,7 @@ flowchart TD
     subgraph HostServer["Your Server / VPS - 50MB RAM Footprint"]
         ReverseProxy["Nginx / Caddy<br/>(SSL Termination & Buffer Bypass)"]
         FastAPIServer["FastAPI Server (main.py)<br/>Async Streaming Engine"]
-        SQLiteDB[("SQLite Database (drive.db)<br/>File Metadata & Tokens")]
+        TursoDB[("Turso (libSQL)<br/>File Metadata & Tokens")]
     end
 
     subgraph TelegramCloud["Telegram Infrastructure - Unlimited Storage"]
@@ -107,7 +107,7 @@ flowchart TD
     GuestUser -->|Public Token Access| ReverseProxy
 
     ReverseProxy -->|Proxy Pass: Port 3005| FastAPIServer
-    FastAPIServer -->|Query Metadata & Auth| SQLiteDB
+    FastAPIServer -->|Query Metadata & Auth| TursoDB
     FastAPIServer -->|Stream Byte Chunks On-The-Fly| MTProto
     MTProto -->|Store File Chunks| PrivateChannel
 ```
@@ -158,7 +158,7 @@ flowchart LR
 ```mermaid
 flowchart TD
     Admin["Drive Owner<br/>(Authenticated via ADMIN_PASS)"]
-    Admin -->|Click 'Share Folder'| GenToken["Generate Secure URL-safe Token<br/>(Stored in SQLite)"]
+    Admin -->|Click 'Share Folder'| GenToken["Generate Secure URL-safe Token<br/>(Stored in Turso)"]
     GenToken --> PublicLink["Public Link:<br/>https://your-domain.com/share/token"]
 
     PublicLink --> Visitor["Public Visitor / Client<br/>(Zero Login Required)"]
@@ -222,7 +222,13 @@ BOT_TOKEN="YOUR_BOT_TOKEN"
 CHANNEL_ID="-100xxxxxxxxxx"
 ADMIN_PASS="ChangeThisToAStrongPassword"
 PORT="3005"
+TURSO_DATABASE_URL="libsql://your-database-your-org.turso.io"
+TURSO_AUTH_TOKEN="YOUR_TURSO_AUTH_TOKEN"
 ```
+
+The application requires a Turso database URL and auth token. Database setup and
+schema migrations run against Turso at startup; DarzDrive does not create or use
+a local `drive.db` file.
 
 ### 3. Launch Server
 ```bash
@@ -236,7 +242,7 @@ Open **[http://localhost:3005](http://localhost:3005)** in your browser!
 
 ### Method 1: Docker & Docker Compose
 
-Docker ensures an isolated, reproducible setup with persistent SQLite storage.
+Docker ensures an isolated, reproducible setup with metadata stored in Turso.
 
 #### 1. Setup Environment
 ```bash
@@ -256,7 +262,7 @@ docker compose logs -f
 docker compose down
 ```
 
-The database (`drive.db`) is mounted from the host root, ensuring your metadata persists across container restarts and updates.
+Database persistence is managed by Turso, so no local database volume is needed.
 
 ---
 
@@ -555,7 +561,7 @@ TG Cloud Drive is engineered to run seamlessly on budget cloud servers ($3–$5/
 1. **Zero Disk Caching**: Streaming uses Telegram MTProto chunk iterators. File bytes are piped straight to the client socket without touching local disk storage.
 2. **Predictable Memory Footprint**: Memory usage stays under **60 MB** even when streaming large 2GB media files.
 3. **Async Concurrency**: Built with Python `asyncio` and `uvicorn`, handling multiple concurrent streaming connections effortlessly.
-4. **Lightweight Database**: Uses SQLite in Write-Ahead-Logging (`WAL`) mode with indexing on file paths and share tokens for sub-millisecond query responses.
+4. **Managed Database**: File metadata and share tokens are stored in Turso (libSQL), independently of the VPS filesystem.
 
 ---
 
