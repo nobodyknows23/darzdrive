@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Archive, AudioLines, Check, ChevronLeft, ChevronRight, Clock3,
+  Archive, ArrowLeft, AudioLines, Check, ChevronLeft, ChevronRight, Clock3,
   File, FileText, Film, Folder, HardDrive, Heart, Image, KeyRound, LayoutDashboard,
   List, LockKeyhole, Moon, MoreHorizontal, Play, ShieldCheck,
   Sparkles, Sun, Upload, Video, X,
@@ -27,15 +27,60 @@ function categoryFor(file) {
   return 'others';
 }
 
+function parseUploadDate(value) {
+  if (!value) return null;
+  const timestamp = typeof value === 'string' && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)
+    ? `${value.replace(' ', 'T')}Z`
+    : value;
+  const date = new Date(timestamp);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 function formatUploadDate(value, options = {}) {
-  if (!value) return 'Date unavailable';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return 'Date unavailable';
+  const date = parseUploadDate(value);
+  if (!date) return 'Date unavailable';
   return new Intl.DateTimeFormat('en-IN', {
     timeZone: 'Asia/Kolkata',
     dateStyle: options.dateStyle || 'medium',
-    ...(options.time ? { timeStyle: 'short' } : {}),
+    ...(options.timeStyle ? { timeStyle: options.timeStyle } : options.time ? { timeStyle: 'short' } : {}),
   }).format(date);
+}
+
+function uploadTimestamp(file) {
+  return parseUploadDate(file.created_at)?.getTime() ?? 0;
+}
+
+function uploadFileWithProgress(file, folder, adminKey, onProgress) {
+  return new Promise((resolve, reject) => {
+    const body = new FormData();
+    body.append('file', file);
+    body.append('folder', folder);
+
+    const request = new XMLHttpRequest();
+    request.open('POST', '/api/upload');
+    request.setRequestHeader('x-auth', adminKey);
+    request.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable) onProgress(event.loaded / event.total);
+    });
+    request.addEventListener('load', () => {
+      let result;
+      try {
+        result = JSON.parse(request.responseText);
+      } catch {
+        reject(new Error(`Upload failed for ${file.name}: the server returned an invalid response.`));
+        return;
+      }
+      if (request.status < 200 || request.status >= 300) {
+        const detail = result && typeof result.detail === 'string' ? result.detail : `Upload failed for ${file.name}.`;
+        reject(new Error(detail));
+        return;
+      }
+      resolve(result);
+    });
+    request.addEventListener('error', () => reject(new Error(`Network error while uploading ${file.name}.`)));
+    request.addEventListener('abort', () => reject(new Error(`Upload cancelled for ${file.name}.`)));
+    request.send(body);
+  });
 }
 
 function mediaUrl(file, vaultMode) {
@@ -223,9 +268,7 @@ function FileCard({
         </div>
         <div className="mt-3 flex items-center justify-between gap-2 text-[11px] text-slate-500">
           <span>{formatBytes(file.size)}</span>
-          <span title="Original Telegram upload time in India Standard Time">
-            {formatUploadDate(file.created_at, { time: true })}
-          </span>
+          <span>{formatUploadDate(file.created_at)}</span>
         </div>
         {missing && <p className="mt-2 text-xs text-rose-300">Deleted from Telegram</p>}
         {!missing && !vaultMode && file.duplicate_count > 1 && (
@@ -245,6 +288,11 @@ function FileCard({
             )}
           </div>
         )}
+        <p className="mt-3 border-t border-white/5 pt-2 text-[10px] text-slate-500" title="Telegram upload time displayed in India Standard Time (UTC+05:30)">
+          <time dateTime={file.created_at || undefined}>
+            Uploaded {formatUploadDate(file.created_at, { dateStyle: 'short', timeStyle: 'medium' })} IST
+          </time>
+        </p>
       </div>
     </article>
   );
@@ -301,12 +349,12 @@ function PreviewOverlay({ file, files, vaultMode, onClose, onChange }) {
       <header className="flex items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="truncate text-sm font-semibold text-white">{file.name}</h2>
-          <p className="mt-1 text-xs text-slate-400">{formatBytes(file.size)} · {formatUploadDate(file.created_at, { time: true })}</p>
+          <p className="mt-1 text-xs text-slate-400">{formatBytes(file.size)} · Uploaded {formatUploadDate(file.created_at, { dateStyle: 'short', timeStyle: 'medium' })} IST</p>
         </div>
         <div className="flex items-center gap-2">
           <a href={`${stream}?dl=1`} className="rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/10">Download</a>
-          <button type="button" onClick={onClose} aria-label="Close preview" className="rounded-xl border border-white/10 p-2 text-slate-300 hover:bg-white/10">
-            <X className="h-4 w-4" />
+          <button type="button" onClick={onClose} aria-label="Back to files" className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-300 hover:bg-white/10">
+            <ArrowLeft className="h-4 w-4" /> Back
           </button>
         </div>
       </header>
@@ -358,13 +406,17 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
   const [error, setError] = useState('');
   const [sync, setSync] = useState(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [preview, setPreview] = useState(null);
   const [vaultFiles, setVaultFiles] = useState([]);
   const [vaultUnlocked, setVaultUnlocked] = useState(false);
   const [vaultConfigured, setVaultConfigured] = useState(false);
   const [vaultKey, setVaultKey] = useState('');
   const [vaultPrompt, setVaultPrompt] = useState(false);
-  const [theme, setTheme] = useState(localStorage.getItem('darzdrive_theme') || 'dark');
+  const [theme, setTheme] = useState(() => {
+    const savedTheme = localStorage.getItem('darzdrive_theme');
+    return savedTheme === 'dark' ? 'dark' : 'light';
+  });
   const [moveFolder, setMoveFolder] = useState('/');
   const inputRef = useRef(null);
   const adminKey = getAdminKey();
@@ -458,13 +510,16 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
     if (query) files = files.filter((file) => file.name.toLowerCase().includes(query));
     if (dateFilter !== 'all') {
       const threshold = Date.now() - (dateFilter === 'today' ? 86400000 : dateFilter === 'week' ? 604800000 : 2592000000);
-      files = files.filter((file) => new Date(file.created_at).getTime() >= threshold);
+      files = files.filter((file) => {
+        const uploadedAt = parseUploadDate(file.created_at)?.getTime();
+        return uploadedAt !== undefined && uploadedAt >= threshold;
+      });
     }
     const sorted = [...files];
-    if (sort === 'oldest') sorted.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    if (sort === 'oldest') sorted.sort((a, b) => uploadTimestamp(a) - uploadTimestamp(b));
     else if (sort === 'largest') sorted.sort((a, b) => b.size - a.size);
     else if (sort === 'name') sorted.sort((a, b) => a.name.localeCompare(b.name));
-    else sorted.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    else sorted.sort((a, b) => uploadTimestamp(b) - uploadTimestamp(a));
     return sorted;
   }, [activeFiles, dateFilter, folder, searchQuery, section, sort, vaultFiles]);
 
@@ -472,9 +527,9 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
     if (!['photos', 'all', 'videos', 'documents', 'others'].includes(section)) return [];
     const groups = new Map();
     for (const file of sectionFiles) {
-      const date = new Date(file.created_at);
+      const date = parseUploadDate(file.created_at);
       let groupKey = 'unknown';
-      if (!Number.isNaN(date.getTime())) {
+      if (date) {
         const parts = new Intl.DateTimeFormat('en', {
           timeZone: 'Asia/Kolkata',
           year: 'numeric',
@@ -491,7 +546,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
   const photos = useMemo(
     () => activeFiles
       .filter((file) => categoryFor(file) === 'photos')
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at)),
+      .sort((a, b) => uploadTimestamp(b) - uploadTimestamp(a)),
     [activeFiles],
   );
   const categoryStorage = useMemo(
@@ -543,21 +598,26 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
       return;
     }
     setUploading(true);
+    setUploadProgress({ percent: 0, fileName: selectedFiles[0].name, fileIndex: 1, totalFiles: selectedFiles.length });
     setError('');
     try {
-      for (const file of selectedFiles) {
-        const body = new FormData();
-        body.append('file', file);
-        body.append('folder', folder === 'all' ? '/' : folder);
-        const response = await fetch('/api/upload', { method: 'POST', headers: { 'x-auth': adminKey }, body });
-        if (!response.ok) {
-          const result = await response.json();
-          throw new Error(result.detail || `Upload failed for ${file.name}.`);
-        }
+      const totalBytes = selectedFiles.reduce((sum, file) => sum + file.size, 0);
+      let completedBytes = 0;
+      for (const [index, file] of selectedFiles.entries()) {
+        const percent = totalBytes ? Math.floor((completedBytes / totalBytes) * 100) : 0;
+        setUploadProgress({ percent, fileName: file.name, fileIndex: index + 1, totalFiles: selectedFiles.length });
+        await uploadFileWithProgress(file, folder === 'all' ? '/' : folder, adminKey, (ratio) => {
+          const currentBytes = completedBytes + file.size * Math.min(ratio, 1);
+          const percent = totalBytes ? Math.min(99, Math.floor((currentBytes / totalBytes) * 100)) : 0;
+          setUploadProgress({ percent, fileName: file.name, fileIndex: index + 1, totalFiles: selectedFiles.length });
+        });
+        completedBytes += file.size;
       }
+      setUploadProgress({ percent: 100, fileName: 'Upload complete', fileIndex: selectedFiles.length, totalFiles: selectedFiles.length });
       await loadFiles();
     } catch (err) {
       setError(err.message);
+      setUploadProgress(null);
     } finally {
       setUploading(false);
     }
@@ -848,6 +908,11 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
+              {section !== 'dashboard' && (
+                <button type="button" onClick={() => changeSection('dashboard')} className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3.5 py-2.5 text-sm text-slate-200 hover:bg-white/5">
+                  <ArrowLeft className="h-4 w-4" /> Back to dashboard
+                </button>
+              )}
               {section === 'vault' && vaultUnlocked ? (
                 <button type="button" onClick={lockVault} className="inline-flex items-center gap-2 rounded-xl border border-violet-300/20 bg-violet-300/10 px-4 py-2.5 text-sm font-semibold text-violet-200 hover:bg-violet-300/15">
                   <LockKeyhole className="h-4 w-4" /> Lock vault
@@ -865,7 +930,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
                         <Folder className="mr-2 inline h-4 w-4" />New folder
                       </button>
                       <button type="button" onClick={() => inputRef.current?.click()} disabled={uploading} className="rounded-xl bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-sky-300 disabled:opacity-50">
-                        <Upload className="mr-2 inline h-4 w-4" />{uploading ? 'Uploading…' : 'Upload'}
+                        <Upload className="mr-2 inline h-4 w-4" />{uploading ? `Uploading ${uploadProgress?.percent ?? 0}%` : 'Upload'}
                       </button>
                       <input ref={inputRef} type="file" multiple hidden onChange={uploadFiles} />
                     </>
@@ -874,6 +939,29 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
               )}
             </div>
           </section>
+
+          {uploadProgress && (
+            <section className="mb-6 rounded-xl border border-sky-500/20 bg-white p-3" role="status" aria-live="polite">
+              <div className="mb-2 flex items-center justify-between gap-3 text-xs">
+                <span className="min-w-0 truncate font-medium text-slate-700">
+                  {uploadProgress.percent === 100
+                    ? uploadProgress.fileName
+                    : `Uploading ${uploadProgress.fileIndex}/${uploadProgress.totalFiles}: ${uploadProgress.fileName}`}
+                </span>
+                <span className="shrink-0 font-semibold text-sky-700">{uploadProgress.percent}%</span>
+              </div>
+              <div
+                className="h-2 overflow-hidden rounded-full bg-slate-200"
+                role="progressbar"
+                aria-label="File upload progress"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={uploadProgress.percent}
+              >
+                <div className="h-full rounded-full bg-sky-600 transition-[width] duration-150" style={{ width: `${uploadProgress.percent}%` }} />
+              </div>
+            </section>
+          )}
 
           {section === 'dashboard' && (
             <>

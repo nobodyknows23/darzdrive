@@ -24,7 +24,9 @@ export default function PreviewPage({ messageId }) {
         <section className="max-w-md rounded-2xl border border-white/10 bg-[#111726] p-8 text-center">
           <h1 className="text-xl font-bold text-white">File unavailable</h1>
           <p className="my-5 text-sm text-slate-400">{error}</p>
-          <a href="/" className="text-sm font-semibold text-sky-400">Return to My Drive</a>
+          <a href="/" className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-4 py-2 text-sm font-semibold text-sky-400 hover:bg-white/5">
+            <ArrowLeft className="h-4 w-4" /> Back to My Drive
+          </a>
         </section>
       </main>
     );
@@ -58,8 +60,8 @@ export default function PreviewPage({ messageId }) {
     <main className="min-h-screen bg-[#080c14] px-4 py-6 text-slate-100 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-6xl">
         <header className="mb-5 flex flex-wrap items-center justify-between gap-3">
-          <a href={backUrl} className="inline-flex items-center gap-2 text-sm text-slate-300 hover:text-white">
-            <ArrowLeft className="h-4 w-4" /> My Drive
+          <a href={backUrl} className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-4 py-2 text-sm font-semibold text-slate-300 hover:bg-white/5">
+            <ArrowLeft className="h-4 w-4" /> Back to My Drive
           </a>
           <a href={downloadUrl} className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400">
             <Download className="h-4 w-4" /> Download

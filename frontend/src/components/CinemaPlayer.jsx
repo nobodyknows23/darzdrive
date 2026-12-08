@@ -212,7 +212,7 @@ export default function CinemaPlayer({ src, poster, title, onEnded }) {
       )}
 
       {/* Gradient Bottom Controls */}
-      <div className={`absolute inset-x-0 bottom-0 pt-16 pb-4 px-6 bg-gradient-to-t from-black/95 via-black/60 to-transparent transition-opacity duration-300 ${showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
+      <div className={`theme-dark-control absolute inset-x-0 bottom-0 pt-16 pb-4 px-6 bg-gradient-to-t from-black/95 via-black/60 to-transparent transition-opacity duration-300 ${showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
         {/* Timeline Slider */}
         <div 
           onClick={handleSeek}
