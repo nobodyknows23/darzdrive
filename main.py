@@ -29,7 +29,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from database import connect_db, startup_database_error, table_columns
+from database import (
+    backfill_legacy_file_channel,
+    connect_db,
+    startup_database_error,
+    table_columns,
+)
 from auth import router as auth_router
 from migrations.migration_manager import apply_migrations
 
@@ -274,6 +279,8 @@ def init_db():
             c.execute("ALTER TABLE files ADD COLUMN duration REAL")
         if "file_id" not in file_columns:
             c.execute("ALTER TABLE files ADD COLUMN file_id TEXT")
+        # Older deployments used a single configured channel before storing its ID per row.
+        legacy_channel_rows = backfill_legacy_file_channel(c, CHANNEL_ID)
         c.execute("SELECT id FROM files WHERE file_id IS NULL")
         missing_file_ids = [row["id"] for row in c.fetchall()]
         c.execute("SELECT file_id FROM files WHERE file_id IS NOT NULL")
@@ -294,6 +301,11 @@ def init_db():
             c.execute("ALTER TABLE folders ADD COLUMN share_token TEXT")
         if "channel_id" not in folder_columns:
             c.execute("ALTER TABLE folders ADD COLUMN channel_id INTEGER")
+        if CHANNEL_ID:
+            c.execute(
+                "UPDATE folders SET channel_id = ? WHERE channel_id IS NULL",
+                (CHANNEL_ID,),
+            )
         c.execute("UPDATE folders SET share_token = NULL WHERE channel_id IS NULL")
 
         if "user_id" not in file_columns:
@@ -320,6 +332,13 @@ def init_db():
                 last_error TEXT
             )
         """)
+        if legacy_channel_rows:
+            # Re-scan Telegram so stale legacy references are reconciled against channel history.
+            c.execute(
+                "UPDATE channel_sync_state SET last_success_at = NULL "
+                "WHERE channel_id = ?",
+                (CHANNEL_ID,),
+            )
         c.execute("""
             CREATE TABLE IF NOT EXISTS vault_items (
                 vault_id TEXT PRIMARY KEY,
@@ -3465,9 +3484,13 @@ async def get_channel_sync_status(x_auth: str = Header("")):
 
 @app.api_route("/api/files", methods=["GET", "HEAD"])
 async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = Header("")):
+    verify_auth(x_auth)
+    if not CHANNEL_ID:
+        raise HTTPException(status_code=503, detail="CHANNEL_ID is not configured.")
     conn = connect_db()
-    c = conn.cursor()
-    file_query = """
+    try:
+        c = conn.cursor()
+        file_query = """
         SELECT f.*,
             (SELECT COUNT(*) FROM files dup
              WHERE dup.channel_id = f.channel_id
@@ -3475,99 +3498,100 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
                  AND dup.telegram_deleted = 0) AS duplicate_count
         FROM files f
         WHERE f.channel_id = ?
-    """
-    if all_files or folder in ("all", "*"):
-        c.execute(file_query + " ORDER BY f.id DESC", (CHANNEL_ID,))
-    else:
-        c.execute(
-            file_query + " AND f.folder = ? ORDER BY f.id DESC",
-            (CHANNEL_ID, folder),
-        )
-    rows = [serialize_file_row(r) for r in c.fetchall()]
+        """
+        if all_files or folder in ("all", "*"):
+            c.execute(file_query + " ORDER BY f.id DESC", (CHANNEL_ID,))
+        else:
+            c.execute(
+                file_query + " AND f.folder = ? ORDER BY f.id DESC",
+                (CHANNEL_ID, folder),
+            )
+        rows = [serialize_file_row(r) for r in c.fetchall()]
 
-    c.execute("""
+        c.execute("""
         SELECT DISTINCT folder FROM (
             SELECT folder FROM files WHERE channel_id = ?
             UNION
             SELECT path as folder FROM folders WHERE channel_id = ?
         ) WHERE folder IS NOT NULL ORDER BY folder ASC
-    """, (CHANNEL_ID, CHANNEL_ID))
-    all_folders = [r["folder"] for r in c.fetchall()]
-    if "/" not in all_folders:
-        all_folders.insert(0, "/")
+        """, (CHANNEL_ID, CHANNEL_ID))
+        all_folders = [r["folder"] for r in c.fetchall()]
+        if "/" not in all_folders:
+            all_folders.insert(0, "/")
 
-    subfolders = set()
-    norm_folder = folder.rstrip("/") + "/"
-    for f in all_folders:
-        if f.startswith(norm_folder) and f != folder:
-            rel = f[len(norm_folder):]
-            first_part = rel.split("/")[0]
-            if first_part:
-                subfolders.add(norm_folder + first_part)
+        subfolders = set()
+        norm_folder = folder.rstrip("/") + "/"
+        for f in all_folders:
+            if f.startswith(norm_folder) and f != folder:
+                rel = f[len(norm_folder):]
+                first_part = rel.split("/")[0]
+                if first_part:
+                    subfolders.add(norm_folder + first_part)
 
-    c.execute(
-        "SELECT folder, name, size, mime_type, file_unique_id "
-        "FROM files WHERE channel_id = ? AND telegram_deleted = 0",
-        (CHANNEL_ID,),
-    )
-    category_stats = {}
-    folder_stats = {}
-    fingerprint_counts = {}
-    total_files = 0
-    total_size = 0
-    for metadata in c.fetchall():
-        file_data = dict(metadata)
-        size = int(file_data["size"] or 0)
-        total_files += 1
-        total_size += size
-        category = file_category(file_data["mime_type"], file_data["name"])
-        category_stats.setdefault(category, {"category": category, "count": 0, "size": 0})
-        category_stats[category]["count"] += 1
-        category_stats[category]["size"] += size
-        path = file_data["folder"] or "/"
-        folder_stats.setdefault(path, {"path": path, "count": 0, "size": 0})
-        folder_stats[path]["count"] += 1
-        folder_stats[path]["size"] += size
-        fingerprint = file_data["file_unique_id"]
-        if fingerprint:
-            fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
+        c.execute(
+            "SELECT folder, name, size, mime_type, file_unique_id "
+            "FROM files WHERE channel_id = ? AND telegram_deleted = 0",
+            (CHANNEL_ID,),
+        )
+        category_stats = {}
+        folder_stats = {}
+        fingerprint_counts = {}
+        total_files = 0
+        total_size = 0
+        for metadata in c.fetchall():
+            file_data = dict(metadata)
+            size = int(file_data["size"] or 0)
+            total_files += 1
+            total_size += size
+            category = file_category(file_data["mime_type"], file_data["name"])
+            category_stats.setdefault(category, {"category": category, "count": 0, "size": 0})
+            category_stats[category]["count"] += 1
+            category_stats[category]["size"] += size
+            path = file_data["folder"] or "/"
+            folder_stats.setdefault(path, {"path": path, "count": 0, "size": 0})
+            folder_stats[path]["count"] += 1
+            folder_stats[path]["size"] += size
+            fingerprint = file_data["file_unique_id"]
+            if fingerprint:
+                fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
 
-    c.execute(
-        "SELECT COUNT(*) AS missing_files FROM files "
-        "WHERE channel_id = ? AND telegram_deleted = 1",
-        (CHANNEL_ID,),
-    )
-    missing_files = int(c.fetchone()["missing_files"])
-    duplicate_files = sum(count - 1 for count in fingerprint_counts.values() if count > 1)
-    stats = {
-        "total_files": total_files,
-        "total_size": total_size,
-        "missing_files": missing_files,
-        "duplicate_files": duplicate_files,
-    }
-    conn.close()
+        c.execute(
+            "SELECT COUNT(*) AS missing_files FROM files "
+            "WHERE channel_id = ? AND telegram_deleted = 1",
+            (CHANNEL_ID,),
+        )
+        missing_files = int(c.fetchone()["missing_files"])
+        duplicate_files = sum(count - 1 for count in fingerprint_counts.values() if count > 1)
+        stats = {
+            "total_files": total_files,
+            "total_size": total_size,
+            "missing_files": missing_files,
+            "duplicate_files": duplicate_files,
+        }
 
-    sorted_subfolders = sorted(list(subfolders))
-    subfolders_meta = []
-    for sf in sorted_subfolders:
-        subfolders_meta.append({
-            "path": sf,
-            "name": sf.split("/")[-1],
-        })
+        sorted_subfolders = sorted(list(subfolders))
+        subfolders_meta = []
+        for sf in sorted_subfolders:
+            subfolders_meta.append({
+                "path": sf,
+                "name": sf.split("/")[-1],
+            })
 
-    return {
-        "files": rows,
-        "folders": all_folders,
-        "subfolders": sorted_subfolders,
-        "subfolders_meta": subfolders_meta,
-        "stats": stats,
-        "category_stats": sorted(category_stats.values(), key=lambda item: item["category"]),
-        "folder_stats": sorted(
-            folder_stats.values(), key=lambda item: (-item["size"], item["path"])
-        ),
-        "base_path": folder,
-        "folder_name": folder.split("/")[-1] if folder != "/" else "My Drive"
-    }
+        return {
+            "files": rows,
+            "folders": all_folders,
+            "subfolders": sorted_subfolders,
+            "subfolders_meta": subfolders_meta,
+            "stats": stats,
+            "category_stats": sorted(category_stats.values(), key=lambda item: item["category"]),
+            "folder_stats": sorted(
+                folder_stats.values(), key=lambda item: (-item["size"], item["path"])
+            ),
+            "base_path": folder,
+            "folder_name": folder.split("/")[-1] if folder != "/" else "My Drive"
+        }
+    finally:
+        conn.close()
 
 
 @app.patch("/api/files/{file_id}/favorite")

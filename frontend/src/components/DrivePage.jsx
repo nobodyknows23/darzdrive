@@ -66,6 +66,7 @@ export default function DrivePage({ searchQuery, setSearchQuery }) {
   });
   const [folder, setFolder] = useState(new URLSearchParams(window.location.search).get('folder') || '/');
   const [loading, setLoading] = useState(true);
+  const [hasLoadedFiles, setHasLoadedFiles] = useState(false);
   const [error, setError] = useState('');
   const [sync, setSync] = useState(null);
   const [uploading, setUploading] = useState(false);
@@ -73,10 +74,24 @@ export default function DrivePage({ searchQuery, setSearchQuery }) {
   const adminKey = getAdminKey();
 
   const loadFiles = async () => {
+    if (!adminKey) {
+      setError('Enter your admin password using the key button to load drive data.');
+      setLoading(false);
+      return;
+    }
     try {
-      const response = await fetch('/api/files?all_files=true');
-      if (!response.ok) throw new Error('Unable to load drive files.');
-      setData(await response.json());
+      const response = await fetch('/api/files?all_files=true', {
+        headers: { 'x-auth': adminKey },
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(result?.detail || `Unable to load drive data (HTTP ${response.status}).`);
+      }
+      if (!result || !Array.isArray(result.files) || !result.stats) {
+        throw new Error('The drive API returned an invalid data response.');
+      }
+      setData(result);
+      setHasLoadedFiles(true);
       setError('');
     } catch (err) {
       setError(err.message);
@@ -224,7 +239,7 @@ export default function DrivePage({ searchQuery, setSearchQuery }) {
             <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-sky-400">Telegram Channel Storage</p>
             <h1 className="text-3xl font-bold text-white">My Drive</h1>
             <p className="mt-2 text-sm text-slate-400">
-              {data.stats.total_files || 0} files · {formatBytes(data.stats.total_size || 0)}
+              {loading ? 'Loading drive data…' : !hasLoadedFiles ? 'Drive data unavailable' : `${data.stats.total_files} files · ${formatBytes(data.stats.total_size)}`}
             </p>
             {(data.stats.missing_files > 0 || data.stats.duplicate_files > 0) && (
               <p className="mt-1 text-xs text-slate-500">
@@ -257,7 +272,9 @@ export default function DrivePage({ searchQuery, setSearchQuery }) {
         <section className="mb-7 rounded-2xl border border-white/10 bg-[#111726] p-5">
           <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="text-lg font-semibold text-white">Storage explorer</h2>
-            <p className="text-xs text-slate-400">Available Telegram files · {formatBytes(data.stats.total_size || 0)} used</p>
+            <p className="text-xs text-slate-400">
+              {loading ? 'Loading drive data…' : !hasLoadedFiles ? 'Drive data unavailable' : `Available Telegram files · ${formatBytes(data.stats.total_size)} used`}
+            </p>
           </div>
           <div className="grid gap-6 lg:grid-cols-2">
             <div>
@@ -271,6 +288,8 @@ export default function DrivePage({ searchQuery, setSearchQuery }) {
                     </div>
                   ))}
                 </div>
+              ) : !hasLoadedFiles ? (
+                <p className="text-sm text-slate-500">Category data unavailable.</p>
               ) : (
                 <p className="text-sm text-slate-500">No available files to summarize.</p>
               )}
@@ -293,6 +312,8 @@ export default function DrivePage({ searchQuery, setSearchQuery }) {
                     </button>
                   ))}
                 </div>
+              ) : !hasLoadedFiles ? (
+                <p className="text-sm text-slate-500">Folder data unavailable.</p>
               ) : (
                 <p className="text-sm text-slate-500">No folders with available files.</p>
               )}
@@ -315,6 +336,13 @@ export default function DrivePage({ searchQuery, setSearchQuery }) {
         {error && <p role="alert" className="mb-5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">{error}</p>}
         {loading ? (
           <p className="py-16 text-center text-slate-400">Loading files…</p>
+        ) : !hasLoadedFiles ? (
+          <div role="alert" className="rounded-2xl border border-rose-500/30 bg-rose-500/10 px-5 py-16 text-center">
+            <p className="text-sm text-rose-200">{error || 'Drive data is unavailable.'}</p>
+            <button type="button" onClick={loadFiles} className="mt-4 rounded-xl border border-white/10 px-4 py-2 text-sm hover:bg-white/5">
+              Retry
+            </button>
+          </div>
         ) : files.length ? (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {files.map((file) => <FileCard key={file.id} file={file} canManage={!!adminKey} onDelete={deleteFile} />)}

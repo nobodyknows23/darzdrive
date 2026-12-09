@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 import auth
+from database import backfill_legacy_file_channel
 from migrations.migration_manager import apply_migrations
 
 
@@ -64,6 +65,26 @@ class AuthFoundationTests(unittest.TestCase):
                 "INSERT INTO users (account_id, username, email, password_hash) "
                 "VALUES ('ABC1234', 'bad-id', 'bad-id@example.test', 'hash')"
             )
+
+    def test_legacy_file_channel_backfill_preserves_rows_and_ignores_invalid_refs(self):
+        cursor = self.connection.cursor()
+        cursor.execute(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, message_id INTEGER, channel_id INTEGER)"
+        )
+        cursor.executemany(
+            "INSERT INTO files (message_id, channel_id) VALUES (?, ?)",
+            [(101, None), (0, None), (202, -100123)],
+        )
+        changed = backfill_legacy_file_channel(cursor, -100123)
+
+        self.assertEqual(changed, 1)
+        rows = cursor.execute(
+            "SELECT message_id, channel_id FROM files ORDER BY id"
+        ).fetchall()
+        self.assertEqual(
+            [(row["message_id"], row["channel_id"]) for row in rows],
+            [(101, -100123), (0, None), (202, -100123)],
+        )
 
     def test_account_creation_retries_random_id_collision(self):
         cursor = self.connection.cursor()

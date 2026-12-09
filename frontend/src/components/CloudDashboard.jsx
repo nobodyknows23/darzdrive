@@ -13,6 +13,7 @@ const SECTIONS = [
   { id: 'photos', label: 'Photos', icon: Image },
   { id: 'videos', label: 'Videos', icon: Film },
   { id: 'documents', label: 'Documents', icon: FileText },
+  { id: 'audio', label: 'Audio', icon: AudioLines },
   { id: 'others', label: 'Others', icon: Archive },
   { id: 'favorites', label: 'Favorites', icon: Heart },
   { id: 'all', label: 'All files', icon: HardDrive },
@@ -23,6 +24,7 @@ function categoryFor(file) {
   const type = getFileTypeInfo(file.mime_type, file.name);
   if (type.isImage) return 'photos';
   if (type.isVideo) return 'videos';
+  if (type.isAudio) return 'audio';
   if (type.isDoc) return 'documents';
   return 'others';
 }
@@ -403,6 +405,8 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
   const [listMode, setListMode] = useState(false);
   const [selected, setSelected] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [hasLoadedFiles, setHasLoadedFiles] = useState(false);
+  const [filesError, setFilesError] = useState('');
   const [error, setError] = useState('');
   const [sync, setSync] = useState(null);
   const [uploading, setUploading] = useState(false);
@@ -422,17 +426,39 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
   const adminKey = getAdminKey();
 
   const loadFiles = useCallback(async () => {
+    if (!adminKey) {
+      setFilesError('Enter the admin password using the key button to load drive data.');
+      setLoading(false);
+      return;
+    }
     try {
-      const response = await fetch('/api/files?all_files=true');
-      if (!response.ok) throw new Error('Unable to load Telegram files.');
-      setData(await response.json());
-      setError('');
+      const response = await fetch('/api/files?all_files=true', {
+        headers: { 'x-auth': adminKey },
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(
+          result?.detail || `Unable to load drive data (HTTP ${response.status}).`,
+        );
+      }
+      if (
+        !result
+        || !Array.isArray(result.files)
+        || !result.stats
+        || !Array.isArray(result.category_stats)
+        || !Array.isArray(result.folder_stats)
+      ) {
+        throw new Error('The drive API returned an invalid data response.');
+      }
+      setData(result);
+      setHasLoadedFiles(true);
+      setFilesError('');
     } catch (err) {
-      setError(err.message);
+      setFilesError(err.message || 'Unable to load drive data.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [adminKey]);
 
   const refreshVault = useCallback(async () => {
     const statusResponse = await fetch('/api/vault/status');
@@ -495,6 +521,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
     photos: activeFiles.filter((file) => categoryFor(file) === 'photos').length,
     videos: activeFiles.filter((file) => categoryFor(file) === 'videos').length,
     documents: activeFiles.filter((file) => categoryFor(file) === 'documents').length,
+    audio: activeFiles.filter((file) => categoryFor(file) === 'audio').length,
     others: activeFiles.filter((file) => categoryFor(file) === 'others').length,
     favorites: activeFiles.filter((file) => file.is_favorite).length,
   }), [activeFiles]);
@@ -503,7 +530,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
     const query = searchQuery.trim().toLowerCase();
     let files = section === 'vault' ? vaultFiles : activeFiles;
     if (section === 'favorites') files = files.filter((file) => file.is_favorite);
-    else if (['photos', 'videos', 'documents', 'others'].includes(section)) {
+    else if (['photos', 'videos', 'documents', 'audio', 'others'].includes(section)) {
       files = files.filter((file) => categoryFor(file) === section);
     }
     if (section !== 'vault' && folder !== 'all') files = files.filter((file) => file.folder === folder);
@@ -524,7 +551,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
   }, [activeFiles, dateFilter, folder, searchQuery, section, sort, vaultFiles]);
 
   const timelineGroups = useMemo(() => {
-    if (!['photos', 'all', 'videos', 'documents', 'others'].includes(section)) return [];
+    if (!['photos', 'all', 'videos', 'documents', 'audio', 'others'].includes(section)) return [];
     const groups = new Map();
     for (const file of sectionFiles) {
       const date = parseUploadDate(file.created_at);
@@ -555,6 +582,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
   );
   const sectionLabel = SECTIONS.find((item) => item.id === section)?.label || 'Dashboard';
   const statSize = activeFiles.reduce((sum, file) => sum + Number(file.size || 0), 0);
+  const fileDataUnavailable = !hasLoadedFiles && !!filesError;
 
   const selectFile = (fileId, checked) => {
     setSelected((previous) => checked
@@ -860,8 +888,10 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
               <span className="text-slate-400">Storage used</span>
               <HardDrive className="h-4 w-4 text-sky-300" />
             </div>
-            <p className="mt-2 text-lg font-semibold text-white">{formatBytes(statSize)}</p>
-            <p className="mt-1 text-[11px] text-slate-500">Stored securely in Telegram</p>
+            <p className="mt-2 text-lg font-semibold text-white">
+              {loading ? 'Loading…' : fileDataUnavailable ? 'Unavailable' : formatBytes(statSize)}
+            </p>
+            <p className="mt-1 text-[11px] text-slate-500">Stored in the configured Telegram channel</p>
           </div>
           <button
             type="button"
@@ -903,8 +933,12 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
                 {section === 'vault'
                   ? vaultUnlocked ? 'Encrypted metadata · Session expires after 12 hours' : 'Locked · Your files stay hidden until unlocked'
                   : section === 'dashboard'
-                    ? `${activeFiles.length.toLocaleString()} files · ${formatBytes(statSize)} stored`
-                    : `${sectionFiles.length.toLocaleString()} ${sectionFiles.length === 1 ? 'file' : 'files'} in this view`}
+                    ? fileDataUnavailable
+                      ? 'Drive data unavailable'
+                      : `${activeFiles.length.toLocaleString()} files · ${formatBytes(statSize)} stored`
+                    : fileDataUnavailable
+                      ? 'Drive data unavailable'
+                      : `${sectionFiles.length.toLocaleString()} ${sectionFiles.length === 1 ? 'file' : 'files'} in this view`}
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -971,6 +1005,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
                   { title: 'Photos', value: counts.photos, detail: `${formatBytes(categoryStorage.image?.size || 0)} stored`, icon: Image, tint: 'text-fuchsia-300 bg-fuchsia-300/10' },
                   { title: 'Videos', value: counts.videos, detail: `${formatBytes(categoryStorage.video?.size || 0)} stored`, icon: Video, tint: 'text-indigo-300 bg-indigo-300/10' },
                   { title: 'Documents', value: counts.documents, detail: `${formatBytes(categoryStorage.document?.size || 0)} stored`, icon: FileText, tint: 'text-amber-300 bg-amber-300/10' },
+                  { title: 'Audio', value: counts.audio, detail: `${formatBytes(categoryStorage.audio?.size || 0)} stored`, icon: AudioLines, tint: 'text-violet-300 bg-violet-300/10' },
                   { title: 'Others', value: counts.others, detail: `${formatBytes(categoryStorage.other?.size || 0)} stored`, icon: Archive, tint: 'text-emerald-300 bg-emerald-300/10' },
                 ].map(({ title, value, detail, icon: Icon, tint }) => (
                   <button key={title} type="button" onClick={() => changeSection(title === 'All files' ? 'all' : title.toLowerCase())} className="rounded-2xl border border-white/5 bg-slate-900/50 p-4 text-left transition hover:border-white/10 hover:bg-slate-900 sm:p-5">
@@ -978,8 +1013,12 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
                       <p className="text-xs font-medium text-slate-400">{title}</p>
                       <span className={`rounded-xl p-2 ${tint}`}><Icon className="h-4 w-4" /></span>
                     </div>
-                    <p className="mt-3 text-2xl font-semibold tracking-tight text-white">{value.toLocaleString()}</p>
-                    <p className="mt-1 text-[11px] text-slate-500">{detail}</p>
+                    <p className="mt-3 text-2xl font-semibold tracking-tight text-white">
+                      {loading ? '…' : fileDataUnavailable ? '—' : value.toLocaleString()}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      {loading ? 'Loading…' : fileDataUnavailable ? 'Unavailable until data loads' : detail}
+                    </p>
                   </button>
                 ))}
               </section>
@@ -1135,8 +1174,31 @@ export default function CloudDashboard({ searchQuery, setSearchQuery }) {
               <button type="button" onClick={() => setError('')} aria-label="Dismiss error"><X className="h-4 w-4" /></button>
             </div>
           )}
+          {filesError && hasLoadedFiles && (
+            <div role="alert" className="mb-5 flex items-center justify-between gap-4 rounded-2xl border border-amber-300/20 bg-amber-300/5 p-4 text-sm text-amber-100">
+              <p>Could not refresh drive data: {filesError}. Showing the last successfully loaded data.</p>
+              <button
+                type="button"
+                onClick={loadFiles}
+                className="shrink-0 rounded-lg border border-white/10 px-3 py-1.5 text-xs hover:bg-white/5"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
-          {loading && section !== 'vault' ? <LoadingGrid /> : pageFiles.length ? (
+          {loading && section !== 'vault' ? <LoadingGrid /> : filesError && !hasLoadedFiles && section !== 'vault' ? (
+            <div role="alert" className="rounded-3xl border border-rose-300/20 bg-rose-300/5 px-6 py-16 text-center">
+              <p className="text-sm font-medium text-rose-200">{filesError}</p>
+              <button
+                type="button"
+                onClick={loadFiles}
+                className="mt-5 rounded-xl border border-white/10 px-4 py-2.5 text-sm text-slate-200 hover:bg-white/5"
+              >
+                Retry loading drive
+              </button>
+            </div>
+          ) : pageFiles.length ? (
             (timelineGroups.length > 0 && !listMode
               ? timelineGroups.map(([date, files]) => (
                 <section key={date} className="mb-8">

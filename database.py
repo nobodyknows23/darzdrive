@@ -39,6 +39,21 @@ def table_columns(cursor, table_name: str) -> set[str]:
     return {column[0] for column in cursor.description or ()}
 
 
+def backfill_legacy_file_channel(cursor, channel_id: int) -> int:
+    if not channel_id:
+        return 0
+    cursor.execute(
+        "SELECT COUNT(*) FROM files WHERE channel_id IS NULL AND message_id > 0"
+    )
+    legacy_count = int(cursor.fetchone()[0])
+    cursor.execute(
+        "UPDATE files SET channel_id = ? "
+        "WHERE channel_id IS NULL AND message_id > 0",
+        (channel_id,),
+    )
+    return legacy_count
+
+
 def startup_database_error(
     error: Exception, rollback_error: Exception | None = None
 ) -> RuntimeError:

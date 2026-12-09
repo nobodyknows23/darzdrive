@@ -34,7 +34,7 @@ The service listens on `PORT` (default `3005`). The React build in `dist/` is se
 
 ## Use the drive
 
-Open the site, enter `ADMIN_PASS` with the key button, then choose **Sync now** to import channel history. On first run DarzDrive scans historical messages; subsequent syncs use a Turso-persisted message checkpoint. DarzDrive also indexes new channel media and edits from Telegram updates. The dashboard starts a catch-up sync after service startup, making missed updates recoverable after a Render restart. Use the adjacent full-scan control to reconcile history and deleted messages. Sync status includes actionable Telegram/database errors and progress.
+Open the site, enter `ADMIN_PASS` with the key button to load the protected drive data, then choose **Sync now** to import channel history. On first run DarzDrive scans historical messages; subsequent syncs use a Turso-persisted message checkpoint. DarzDrive also indexes new channel media and edits from Telegram updates. The dashboard starts a catch-up sync after service startup, making missed updates recoverable after a Render restart. Use the adjacent full-scan control to reconcile history and deleted messages. Sync status includes actionable Telegram/database errors and progress. Existing records from the pre-channel-ID schema are assigned to the configured storage channel at startup and trigger a full Telegram history reconciliation.
 
 Uploads from the web drive are sent to the configured channel and indexed with a random public file ID and a separate Telegram message reference. Use the folder selector to browse folders; folder paths can also be stored in Telegram message captions with `Folder: /path/to/folder`.
 
@@ -48,7 +48,7 @@ The bot must be able to access the configured channel for history and updates. T
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/api/files?all_files=true` | `GET` | List channel files with category/folder summaries, duplicate counts, and missing-message status |
+| `/api/files?all_files=true` | `GET` | Protected channel file listing and category/folder statistics; requires `x-auth: <ADMIN_PASS>` |
 | `/api/files/by-message/{message_id}` | `GET` | Get a file and same-folder siblings |
 | `/api/auth/register` | `POST` | Create an account with username, email, optional phone, password and `confirm_password` |
 | `/api/auth/login` | `POST` | Create an HttpOnly account session using `identifier` and `password` |
