@@ -1,7 +1,8 @@
 from migrations.versioned_migrations import v0001_auth
+from migrations.versioned_migrations import v0002_user_ownership
 
 
-MIGRATIONS = (v0001_auth,)
+MIGRATIONS = (v0001_auth, v0002_user_ownership)
 
 
 def apply_migrations(connection) -> None:

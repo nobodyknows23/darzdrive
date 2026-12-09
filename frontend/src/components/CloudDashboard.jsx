@@ -60,7 +60,7 @@ function uploadFileWithProgress(file, folder, adminKey, onProgress) {
 
     const request = new XMLHttpRequest();
     request.open('POST', '/api/upload');
-    request.setRequestHeader('x-auth', adminKey);
+    if (adminKey) request.setRequestHeader('x-auth', adminKey);
     request.upload.addEventListener('progress', (event) => {
       if (event.lengthComputable) onProgress(event.loaded / event.total);
     });
@@ -394,7 +394,7 @@ function LoadingGrid() {
   );
 }
 
-export default function CloudDashboard({ searchQuery, setSearchQuery, initialSection = 'dashboard' }) {
+export default function CloudDashboard({ searchQuery, setSearchQuery, initialSection = 'dashboard', user }) {
   const [data, setData] = useState({ files: [], folders: ['/'], stats: {}, category_stats: [] });
   const [section, setSection] = useState(initialSection);
   const [folder, setFolder] = useState(
@@ -426,14 +426,15 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
   const adminKey = getAdminKey();
 
   const loadFiles = useCallback(async () => {
-    if (!adminKey) {
-      setFilesError('Enter the admin password using the key button to load drive data.');
+    if (!adminKey && !user) {
+      setFilesError('Sign in to load drive data.');
       setLoading(false);
       return;
     }
     try {
       const response = await fetch('/api/files?all_files=true', {
-        headers: { 'x-auth': adminKey },
+        headers: adminKey ? { 'x-auth': adminKey } : {},
+        credentials: 'same-origin',
       });
       const result = await response.json().catch(() => null);
       if (!response.ok) {
@@ -458,9 +459,15 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
     } finally {
       setLoading(false);
     }
-  }, [adminKey]);
+  }, [adminKey, user]);
 
   const refreshVault = useCallback(async () => {
+    if (!adminKey) {
+      setVaultConfigured(false);
+      setVaultUnlocked(false);
+      setVaultFiles([]);
+      return;
+    }
     const statusResponse = await fetch('/api/vault/status');
     if (!statusResponse.ok) throw new Error('Unable to check Private Vault status.');
     const status = await statusResponse.json();
@@ -479,7 +486,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
     } else {
       setVaultFiles([]);
     }
-  }, []);
+  }, [adminKey]);
 
   const loadSyncStatus = useCallback(async () => {
     if (!adminKey) return;
@@ -621,8 +628,8 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
     const selectedFiles = Array.from(event.target.files || []);
     event.target.value = '';
     if (!selectedFiles.length) return;
-    if (!adminKey) {
-      setError('Set your admin password before uploading files.');
+    if (!adminKey && user?.role !== 'user') {
+      setError('Only registered accounts and administrators can upload files.');
       return;
     }
     setUploading(true);
@@ -845,7 +852,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
 
   return (
     <div data-theme={theme} className="min-h-screen bg-[#080c14] text-slate-100 transition-colors duration-300">
-      <Navbar searchQuery={searchQuery} setSearchQuery={setSearchQuery} missingCount={data.stats.missing_files || 0} />
+      <Navbar searchQuery={searchQuery} setSearchQuery={setSearchQuery} missingCount={data.stats.missing_files || 0} user={user} />
       <div className="mx-auto flex max-w-[1700px]">
         <aside className="hidden w-64 shrink-0 border-r border-white/5 px-4 py-6 lg:block">
           <div className="mb-7 px-3">
@@ -861,7 +868,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
             </div>
           </div>
           <nav className="space-y-1" aria-label="Drive sections">
-            {SECTIONS.map(({ id, label, icon: Icon }) => {
+            {SECTIONS.filter(({ id }) => id !== 'vault' || !!adminKey).map(({ id, label, icon: Icon }) => {
               const isVault = id === 'vault';
               const count = counts[id];
               return (
@@ -905,7 +912,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
 
         <main className="min-w-0 flex-1 px-4 pb-20 pt-6 sm:px-7 lg:px-9">
           <div className="mb-5 flex gap-2 overflow-x-auto pb-2 lg:hidden">
-            {SECTIONS.map(({ id, label, icon: Icon }) => (
+            {SECTIONS.filter(({ id }) => id !== 'vault' || !!adminKey).map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
                 type="button"
@@ -960,9 +967,11 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
                   )}
                   {section !== 'vault' && (
                     <>
-                      <button type="button" onClick={createFolder} className="rounded-xl border border-white/10 px-3.5 py-2.5 text-sm text-slate-200 hover:bg-white/5">
-                        <Folder className="mr-2 inline h-4 w-4" />New folder
-                      </button>
+                      {adminKey && (
+                        <button type="button" onClick={createFolder} className="rounded-xl border border-white/10 px-3.5 py-2.5 text-sm text-slate-200 hover:bg-white/5">
+                          <Folder className="mr-2 inline h-4 w-4" />New folder
+                        </button>
+                      )}
                       <button type="button" onClick={() => inputRef.current?.click()} disabled={uploading} className="rounded-xl bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-sky-300 disabled:opacity-50">
                         <Upload className="mr-2 inline h-4 w-4" />{uploading ? `Uploading ${uploadProgress?.percent ?? 0}%` : 'Upload'}
                       </button>
@@ -1057,7 +1066,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
                 </section>
               )}
 
-              <section className="mb-8 overflow-hidden rounded-3xl border border-sky-200/10 bg-gradient-to-br from-sky-400/[0.12] via-indigo-500/[0.08] to-violet-500/[0.12] p-5 sm:p-7">
+              {adminKey && <section className="mb-8 overflow-hidden rounded-3xl border border-sky-200/10 bg-gradient-to-br from-sky-400/[0.12] via-indigo-500/[0.08] to-violet-500/[0.12] p-5 sm:p-7">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
                     <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-sky-200">
@@ -1084,7 +1093,7 @@ export default function CloudDashboard({ searchQuery, setSearchQuery, initialSec
                   <div><p className="text-slate-400">Newly missing</p><p className="mt-1 font-semibold text-white">{sync?.missing || 0}</p></div>
                   <div><p className="text-slate-400">Sync state</p><p className="mt-1 font-semibold capitalize text-white">{sync?.status || 'loading'}</p></div>
                 </div>
-              </section>
+              </section>}
 
               {photos.length > 0 && (
                 <section className="mb-8">

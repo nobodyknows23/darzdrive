@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import unittest
@@ -26,6 +27,7 @@ class AuthFoundationTests(unittest.TestCase):
         first = auth.hash_password("correct horse battery staple")
         second = auth.hash_password("correct horse battery staple")
         self.assertNotEqual(first, second)
+        self.assertTrue(first.startswith("$argon2id$"))
         self.assertTrue(auth.verify_password("correct horse battery staple", first))
         self.assertFalse(auth.verify_password("incorrect password", first))
         self.assertFalse(auth.verify_password("anything", "invalid-hash"))
@@ -181,7 +183,7 @@ class AuthEndpointTests(unittest.IsolatedAsyncioTestCase):
             {
                 "username": "sample-user",
                 "email": "sample@example.test",
-                "phone": "",
+                "phone": "+15555550101",
                 "password": "a sufficiently long password",
                 "confirm_password": "a sufficiently long password",
             },
@@ -194,7 +196,7 @@ class AuthEndpointTests(unittest.IsolatedAsyncioTestCase):
         login_request = self.make_request(
             "POST",
             "/api/auth/login",
-            {"identifier": "SAMPLE-USER", "password": "a sufficiently long password"},
+            {"identifier": account_id, "password": "a sufficiently long password"},
         )
         response = await auth.login(login_request)
         self.assertEqual(response.status_code, 200)
@@ -229,6 +231,140 @@ class AuthEndpointTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         self.assertEqual(error.exception.status_code, 401)
+
+    async def test_duplicate_registration_is_rejected(self):
+        registration = {
+            "username": "duplicate-user",
+            "email": "duplicate@example.test",
+            "phone": "+15555550102",
+            "password": "a sufficiently long password",
+            "confirm_password": "a sufficiently long password",
+        }
+        await auth.register(self.make_request("POST", "/api/auth/register", registration))
+        with self.assertRaises(HTTPException) as error:
+            await auth.register(self.make_request("POST", "/api/auth/register", registration))
+        self.assertEqual(error.exception.status_code, 409)
+
+    async def test_invalid_credentials_and_expired_registered_session_are_rejected(self):
+        registration = {
+            "username": "expiry-user",
+            "email": "expiry@example.test",
+            "phone": "+15555550103",
+            "password": "a sufficiently long password",
+            "confirm_password": "a sufficiently long password",
+        }
+        response = await auth.register(
+            self.make_request("POST", "/api/auth/register", registration)
+        )
+        registered = json.loads(response.body)
+        invalid = self.make_request(
+            "POST",
+            "/api/auth/login",
+            {"identifier": registered["user"]["account_id"], "password": "wrong password"},
+        )
+        with self.assertRaises(HTTPException) as error:
+            await auth.login(invalid)
+        self.assertEqual(error.exception.status_code, 401)
+
+        user_id = self.anchor.execute(
+            "SELECT id FROM users WHERE account_id = ?",
+            (registered["user"]["account_id"],),
+        ).fetchone()["id"]
+        self.anchor.execute(
+            "UPDATE sessions SET expires_at = '2000-01-01 00:00:00' WHERE user_id = ?",
+            (user_id,),
+        )
+        self.anchor.commit()
+        cookie = SimpleCookie()
+        cookie.load(response.headers["set-cookie"])
+        session_cookie = cookie[auth.AUTH_COOKIE_NAME]
+        with self.assertRaises(HTTPException) as error:
+            auth.get_current_user(
+                self.make_request(
+                    "GET",
+                    "/api/auth/me",
+                    cookie=f"{auth.AUTH_COOKIE_NAME}={session_cookie.value}",
+                )
+            )
+        self.assertEqual(error.exception.status_code, 401)
+
+    async def test_legacy_scrypt_password_is_rehashed_after_successful_login(self):
+        salt = bytes.fromhex("00" * 16)
+        digest = hashlib.scrypt(
+            b"legacy password", salt=salt, n=2**14, r=8, p=1, dklen=64,
+            maxmem=64 * 1024 * 1024,
+        )
+        legacy_hash = f"scrypt$16384$8$1${salt.hex()}${digest.hex()}"
+        cursor = self.anchor.cursor()
+        user = auth._create_user(
+            cursor,
+            {
+                "username": "legacy-user",
+                "email": "legacy@example.test",
+                "phone": None,
+                "password_hash": legacy_hash,
+            },
+        )
+        self.anchor.commit()
+
+        response = await auth.login(
+            self.make_request(
+                "POST",
+                "/api/auth/login",
+                {"identifier": user["account_id"], "password": "legacy password"},
+            )
+        )
+        self.assertEqual(response.status_code, 200)
+        stored_hash = self.anchor.execute(
+            "SELECT password_hash FROM users WHERE id = ?", (user["id"],)
+        ).fetchone()["password_hash"]
+        self.assertTrue(stored_hash.startswith("$argon2id$"))
+
+    async def test_guest_session_is_created_and_expires(self):
+        response = await auth.create_guest_session(
+            self.make_request("POST", "/api/auth/guest")
+        )
+        payload = json.loads(response.body)
+        self.assertEqual(payload["user"]["role"], "guest")
+        self.assertEqual(len(payload["user"]["account_id"]), 7)
+        cookie = SimpleCookie()
+        cookie.load(response.headers["set-cookie"])
+        session_cookie = cookie[auth.AUTH_COOKIE_NAME]
+        self.assertEqual(
+            session_cookie["max-age"], str(int(auth.GUEST_SESSION_DURATION.total_seconds()))
+        )
+
+        cookie_value = f"{auth.AUTH_COOKIE_NAME}={session_cookie.value}"
+        current = auth.get_current_user(
+            self.make_request("GET", "/api/auth/me", cookie=cookie_value)
+        )
+        self.assertEqual(current["role"], "guest")
+
+        self.anchor.execute(
+            "UPDATE guest_accounts SET expires_at = '2000-01-01 00:00:00' "
+            "WHERE user_id = (SELECT id FROM users WHERE account_id = ?)",
+            (payload["user"]["account_id"],),
+        )
+        self.anchor.commit()
+        with self.assertRaises(HTTPException) as error:
+            auth.get_current_user(
+                self.make_request("GET", "/api/auth/me", cookie=cookie_value)
+            )
+        self.assertEqual(error.exception.status_code, 401)
+
+    async def test_password_recovery_does_not_claim_delivery_or_reveal_account_existence(self):
+        existing = await auth.request_password_reset(
+            self.make_request(
+                "POST", "/api/auth/password-reset", {"identifier": "known@example.test"}
+            )
+        )
+        missing = await auth.request_password_reset(
+            self.make_request(
+                "POST", "/api/auth/password-reset", {"identifier": "missing@example.test"}
+            )
+        )
+        self.assertEqual(json.loads(existing.body), json.loads(missing.body))
+        self.assertIn("No reset link was sent", json.loads(existing.body)["message"])
 
 
 if __name__ == "__main__":

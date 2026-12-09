@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form, Request, HTTPException, Header, Response
@@ -35,7 +36,14 @@ from database import (
     startup_database_error,
     table_columns,
 )
-from auth import router as auth_router
+from auth import (
+    AUTH_COOKIE_SECURE,
+    SESSION_DURATION,
+    _check_same_origin,
+    get_authenticated_user_context,
+    hash_session_token,
+    router as auth_router,
+)
 from migrations.migration_manager import apply_migrations
 
 API_ID = int(os.getenv("API_ID", "0"))
@@ -46,6 +54,8 @@ ADMIN_PASS = os.getenv("ADMIN_PASS", "")
 VAULT_SECRET = os.getenv("VAULT_SECRET", "")
 VAULT_COOKIE_SECURE = os.getenv("VAULT_COOKIE_SECURE", "true").lower() != "false"
 PORT = int(os.getenv("PORT", "3005"))
+THUMBNAIL_ACCESS_SECRET = secrets.token_bytes(32)
+LEGACY_ADMIN_COOKIE_NAME = "darzdrive_admin_session"
 BASE_URL = os.getenv("BASE_URL", "").rstrip("/")
 ALLOWED_TELEGRAM_USERS = os.getenv("ALLOWED_TELEGRAM_USERS", "").strip()
 allowed_user_list = [u.strip().lower() for u in ALLOWED_TELEGRAM_USERS.split(",") if u.strip()]
@@ -107,6 +117,8 @@ def allocate_file_id(cursor) -> str:
 
 def serialize_file_row(row) -> dict:
     data = dict(row)
+    data.pop("owner_user_id", None)
+    data.pop("share_token", None)
     public_id = data.pop("file_id", None)
     if not public_id:
         raise RuntimeError("File record is missing its public file ID.")
@@ -225,7 +237,6 @@ def init_db():
     conn = connect_db()
     c = conn.cursor()
     try:
-        apply_migrations(conn)
         c.execute("""
             CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -256,6 +267,7 @@ def init_db():
             )
         """)
         c.execute("INSERT OR IGNORE INTO folders (path) VALUES ('/')")
+        apply_migrations(conn)
 
         # Inspect result metadata instead of issuing a PRAGMA over HTTP.
         file_columns = table_columns(c, "files")
@@ -760,6 +772,70 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 app.include_router(auth_router)
 
+
+@app.post("/api/auth/admin-session")
+async def create_legacy_admin_session(request: Request, x_auth: str = Header("")):
+    _check_same_origin(request)
+    verify_auth(x_auth)
+    token = secrets.token_urlsafe(32)
+    expires_at = (datetime.now(timezone.utc) + SESSION_DURATION).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO legacy_admin_sessions (token_hash, expires_at) VALUES (?, ?)",
+            (hash_session_token(token), expires_at),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    response = JSONResponse(
+        {"status": "authenticated"},
+        headers={"Cache-Control": "no-store"},
+    )
+    response.set_cookie(
+        LEGACY_ADMIN_COOKIE_NAME,
+        token,
+        max_age=int(SESSION_DURATION.total_seconds()),
+        httponly=True,
+        secure=AUTH_COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return response
+
+
+@app.post("/api/auth/admin-session/logout")
+async def revoke_legacy_admin_session(request: Request):
+    _check_same_origin(request)
+    token = request.cookies.get(LEGACY_ADMIN_COOKIE_NAME)
+    if token:
+        conn = connect_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE legacy_admin_sessions SET revoked_at = CURRENT_TIMESTAMP "
+                "WHERE token_hash = ? AND revoked_at IS NULL",
+                (hash_session_token(token),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    response = JSONResponse(
+        {"status": "logged_out"},
+        headers={"Cache-Control": "no-store"},
+    )
+    response.delete_cookie(
+        LEGACY_ADMIN_COOKIE_NAME,
+        httponly=True,
+        secure=AUTH_COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return response
+
 # Mount Vite React frontend static assets if available
 DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 if os.path.exists(DIST_DIR):
@@ -811,7 +887,16 @@ async def get_or_create_thumbnail(message_id: int) -> Optional[str]:
         # 2. Try FFmpeg extraction fallback if video
         if shutil.which("ffmpeg"):
             try:
-                stream_url = f"http://127.0.0.1:{PORT}/stream/{message_id}"
+                expires = int(time.time()) + 30
+                signature = hmac.new(
+                    THUMBNAIL_ACCESS_SECRET,
+                    f"{message_id}:{expires}".encode("ascii"),
+                    hashlib.sha256,
+                ).hexdigest()
+                stream_url = (
+                    f"http://127.0.0.1:{PORT}/stream/{message_id}"
+                    f"?thumbnail_expires={expires}&thumbnail_signature={signature}"
+                )
                 tmp_path = f"{thumb_path}.tmp.{os.getpid()}.jpg"
                 cmd = [
                     "ffmpeg", "-y", "-ss", "00:00:02",
@@ -833,18 +918,25 @@ async def get_or_create_thumbnail(message_id: int) -> Optional[str]:
     return None
 
 @app.api_route("/thumb/{message_id}", methods=["GET", "HEAD"])
-async def serve_file_thumbnail(message_id: int, request: Request):
+async def serve_file_thumbnail(
+    message_id: int, request: Request, x_auth: str = Header("")
+):
     conn = connect_db()
     c = conn.cursor()
     c.execute(
-        "SELECT id FROM files WHERE message_id = ? AND channel_id = ? "
+        "SELECT id, message_id, owner_user_id, share_token FROM files "
+        "WHERE message_id = ? AND channel_id = ? "
         "AND telegram_deleted = 0",
         (message_id, CHANNEL_ID),
     )
-    row = c.fetchone()
+    result = c.fetchone()
+    row = dict(result) if result else None
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="File not found")
+    row["_private"] = authorize_file_access(
+        request, row, x_auth, request.query_params.get("share_token")
+    )
 
     thumb_path = await get_or_create_thumbnail(message_id)
     if not thumb_path or not os.path.exists(thumb_path):
@@ -853,7 +945,7 @@ async def serve_file_thumbnail(message_id: int, request: Request):
     return FileResponse(
         thumb_path,
         media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=604800, immutable"}
+        headers={"Cache-Control": "private, no-store"}
     )
 
 @app.api_route("/thumb/f/{token}", methods=["GET", "HEAD"])
@@ -2665,6 +2757,85 @@ def verify_auth(password: str):
         raise HTTPException(status_code=401, detail="Invalid Admin Password")
 
 
+def get_drive_access(request: Request, x_auth: str) -> dict:
+    if x_auth:
+        verify_auth(x_auth)
+        return {"admin": True, "owner_user_id": None}
+
+    user = get_authenticated_user_context(request)
+    if user["role"] == "guest":
+        raise HTTPException(status_code=403, detail="Guest sessions cannot access drive files.")
+    if user["role"] in {"admin", "super_admin"}:
+        return {"admin": True, "owner_user_id": None}
+    if user["role"] != "user":
+        raise HTTPException(status_code=403, detail="This account cannot access drive files.")
+    return {"admin": False, "owner_user_id": user["_internal_id"]}
+
+
+def has_legacy_admin_session(request: Request) -> bool:
+    token = request.cookies.get(LEGACY_ADMIN_COOKIE_NAME)
+    if not token:
+        return False
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT 1 FROM legacy_admin_sessions "
+            "WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+            (
+                hash_session_token(token),
+                datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        return cursor.fetchone() is not None
+    finally:
+        conn.close()
+
+
+def authorize_file_access(
+    request: Request,
+    file_row: dict,
+    x_auth: str = "",
+    share_token: str | None = None,
+) -> bool:
+    try:
+        expires = int(request.query_params.get("thumbnail_expires", ""))
+    except ValueError:
+        expires = 0
+    thumbnail_signature = request.query_params.get("thumbnail_signature", "")
+    if expires >= int(time.time()) and expires <= int(time.time()) + 60:
+        expected_signature = hmac.new(
+            THUMBNAIL_ACCESS_SECRET,
+            f"{file_row['message_id']}:{expires}".encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        if thumbnail_signature and secrets.compare_digest(
+            expected_signature, thumbnail_signature
+        ):
+            return True
+    stored_share_token = file_row.get("share_token")
+    if share_token and stored_share_token and secrets.compare_digest(
+        str(stored_share_token), share_token
+    ):
+        return False
+    if not x_auth and has_legacy_admin_session(request):
+        return True
+    if x_auth:
+        verify_auth(x_auth)
+        return True
+
+    user = get_authenticated_user_context(request)
+    if user["role"] in {"admin", "super_admin"}:
+        return True
+    if user["role"] == "guest":
+        raise HTTPException(status_code=403, detail="Guest sessions cannot access drive files.")
+    if user["role"] != "user":
+        raise HTTPException(status_code=403, detail="This account cannot access drive files.")
+    if file_row.get("owner_user_id") != user["_internal_id"]:
+        raise HTTPException(status_code=404, detail="File not found.")
+    return True
+
+
 def encrypt_vault_metadata(metadata: dict) -> bytes:
     if VAULT_KEY is None:
         raise HTTPException(status_code=503, detail="Private Vault is not configured.")
@@ -3483,38 +3654,57 @@ async def get_channel_sync_status(x_auth: str = Header("")):
     return status
 
 @app.api_route("/api/files", methods=["GET", "HEAD"])
-async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = Header("")):
-    verify_auth(x_auth)
+async def list_files(
+    request: Request,
+    response: Response,
+    folder: str = "/",
+    all_files: bool = False,
+    x_auth: str = Header(""),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    access = get_drive_access(request, x_auth)
     if not CHANNEL_ID:
         raise HTTPException(status_code=503, detail="CHANNEL_ID is not configured.")
     conn = connect_db()
     try:
         c = conn.cursor()
+        owner_sql = "" if access["admin"] else " AND f.owner_user_id = ?"
+        owner_params = () if access["admin"] else (access["owner_user_id"],)
+        duplicate_owner_sql = (
+            "" if access["admin"] else " AND dup.owner_user_id = f.owner_user_id"
+        )
         file_query = """
         SELECT f.*,
             (SELECT COUNT(*) FROM files dup
              WHERE dup.channel_id = f.channel_id
                  AND dup.file_unique_id = f.file_unique_id
-                 AND dup.telegram_deleted = 0) AS duplicate_count
+                 AND dup.telegram_deleted = 0""" + duplicate_owner_sql + """) AS duplicate_count
         FROM files f
         WHERE f.channel_id = ?
-        """
+        """ + owner_sql
         if all_files or folder in ("all", "*"):
-            c.execute(file_query + " ORDER BY f.id DESC", (CHANNEL_ID,))
+            c.execute(file_query + " ORDER BY f.id DESC", (CHANNEL_ID, *owner_params))
         else:
             c.execute(
                 file_query + " AND f.folder = ? ORDER BY f.id DESC",
-                (CHANNEL_ID, folder),
+                (CHANNEL_ID, *owner_params, folder),
             )
         rows = [serialize_file_row(r) for r in c.fetchall()]
 
-        c.execute("""
+        if access["admin"]:
+            c.execute("""
         SELECT DISTINCT folder FROM (
             SELECT folder FROM files WHERE channel_id = ?
             UNION
             SELECT path as folder FROM folders WHERE channel_id = ?
         ) WHERE folder IS NOT NULL ORDER BY folder ASC
         """, (CHANNEL_ID, CHANNEL_ID))
+        else:
+            c.execute(
+                "SELECT DISTINCT folder FROM files WHERE channel_id = ? "
+                "AND owner_user_id = ? AND folder IS NOT NULL ORDER BY folder ASC",
+                (CHANNEL_ID, access["owner_user_id"]),
+            )
         all_folders = [r["folder"] for r in c.fetchall()]
         if "/" not in all_folders:
             all_folders.insert(0, "/")
@@ -3530,8 +3720,9 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
 
         c.execute(
             "SELECT folder, name, size, mime_type, file_unique_id "
-            "FROM files WHERE channel_id = ? AND telegram_deleted = 0",
-            (CHANNEL_ID,),
+            "FROM files WHERE channel_id = ? AND telegram_deleted = 0"
+            + ("" if access["admin"] else " AND owner_user_id = ?"),
+            (CHANNEL_ID,) if access["admin"] else (CHANNEL_ID, access["owner_user_id"]),
         )
         category_stats = {}
         folder_stats = {}
@@ -3557,8 +3748,9 @@ async def list_files(folder: str = "/", all_files: bool = False, x_auth: str = H
 
         c.execute(
             "SELECT COUNT(*) AS missing_files FROM files "
-            "WHERE channel_id = ? AND telegram_deleted = 1",
-            (CHANNEL_ID,),
+            "WHERE channel_id = ? AND telegram_deleted = 1"
+            + ("" if access["admin"] else " AND owner_user_id = ?"),
+            (CHANNEL_ID,) if access["admin"] else (CHANNEL_ID, access["owner_user_id"]),
         )
         missing_files = int(c.fetchone()["missing_files"])
         duplicate_files = sum(count - 1 for count in fingerprint_counts.values() if count > 1)
@@ -3834,11 +4026,14 @@ async def delete_folder(path: str, x_auth: str = Header("")):
 
 @app.post("/api/upload")
 async def upload_file(
+    request: Request,
     file: UploadFile = File(...),
     folder: str = Form("/"),
     x_auth: str = Header("")
 ):
-    verify_auth(x_auth)
+    if not x_auth:
+        _check_same_origin(request)
+    access = get_drive_access(request, x_auth)
     folder = normalize_folder_path(folder)
     safe_filename = os.path.basename(file.filename or "upload")
     if safe_filename in {"", ".", ".."}:
@@ -3876,15 +4071,16 @@ async def upload_file(
         """
         INSERT INTO files
             (message_id, name, size, mime_type, folder, share_token, caption,
-             channel_id, created_at, file_unique_id, file_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(channel_id, message_id) DO NOTHING
+             channel_id, created_at, file_unique_id, file_id, owner_user_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(channel_id, message_id) DO UPDATE SET
+            owner_user_id = COALESCE(files.owner_user_id, excluded.owner_user_id)
         """,
         (
             msg.id, safe_filename, file_size, mime_type, folder, share_token,
             msg.caption or "", CHANNEL_ID, msg.date.isoformat(),
             (channel_message_file(msg) or {}).get("file_unique_id"),
-            file_id,
+            file_id, access["owner_user_id"],
         )
     )
     c.execute(
@@ -4124,17 +4320,31 @@ async def batch_delete_files(request: Request, x_auth: str = Header("")):
 
 @app.api_route("/dl/{message_id}", methods=["GET", "HEAD"], operation_id="dl_file_by_id")
 @app.api_route("/dl/{message_id}/{filename:path}", methods=["GET", "HEAD"], operation_id="dl_file_by_id_name")
-async def dl_file(message_id: int, request: Request, filename: str = ""):
-    return await stream_file(message_id=message_id, request=request, filename=filename, dl=1)
+async def dl_file(
+    message_id: int,
+    request: Request,
+    filename: str = "",
+    x_auth: str = Header(""),
+):
+    return await stream_file(
+        message_id=message_id, request=request, filename=filename, dl=1, x_auth=x_auth
+    )
 
 @app.api_route("/stream/{message_id}", methods=["GET", "HEAD"], operation_id="stream_file_by_id")
 @app.api_route("/stream/{message_id}/{filename:path}", methods=["GET", "HEAD"], operation_id="stream_file_by_id_name")
-async def stream_file(message_id: int, request: Request, filename: str = "", dl: int = 0):
+async def stream_file(
+    message_id: int,
+    request: Request,
+    filename: str = "",
+    dl: int = 0,
+    x_auth: str = Header(""),
+):
     conn = connect_db()
     try:
         c = conn.cursor()
         c.execute(
-            "SELECT id, name, size, mime_type, telegram_deleted FROM files "
+            "SELECT id, message_id, name, size, mime_type, telegram_deleted, "
+            "owner_user_id, share_token FROM files "
             "WHERE message_id = ? AND channel_id = ?",
             (message_id, CHANNEL_ID),
         )
@@ -4144,6 +4354,9 @@ async def stream_file(message_id: int, request: Request, filename: str = "", dl:
         conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="File not found")
+    row["_private"] = authorize_file_access(
+        request, row, x_auth, request.query_params.get("share_token")
+    )
     if row["telegram_deleted"]:
         raise HTTPException(status_code=404, detail="Media has been deleted from Telegram")
     return await stream_telegram_media(message_id, request, filename, dl, row)
@@ -4302,7 +4515,7 @@ PLATFORM_PAGE_NAMES = {
 
 
 @app.get("/{page_name}.html", response_class=HTMLResponse)
-async def serve_platform_page(page_name: str):
+async def serve_platform_page(page_name: str, request: Request):
     if page_name not in PLATFORM_PAGE_NAMES:
         not_found_page = os.path.join(os.path.dirname(DIST_INDEX), "404.html")
         if os.path.isfile(not_found_page):
@@ -4314,49 +4527,109 @@ async def serve_platform_page(page_name: str):
             status_code=503,
             detail="Frontend page build is not available. Rebuild the frontend.",
         )
+    if page_name not in {"login", "signup", "forgot-password", "admin-login", "404"}:
+        try:
+            user = get_authenticated_user_context(request)
+        except HTTPException as error:
+            if error.status_code != 401:
+                raise
+            destination = urllib.parse.quote(
+                f"{request.url.path}{'?' + request.url.query if request.url.query else ''}",
+                safe="",
+            )
+            return RedirectResponse(
+                url=f"/login.html?next={destination}", status_code=302
+            )
+        if page_name.startswith("admin-") or page_name == "admin":
+            if user["role"] not in {"admin", "super_admin"}:
+                return RedirectResponse(url="/dashboard.html", status_code=302)
     return FileResponse(page_path)
 
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
-async def serve_ui():
+async def serve_ui(request: Request):
+    try:
+        get_authenticated_user_context(request)
+    except HTTPException as error:
+        if error.status_code != 401:
+            raise
+        destination = urllib.parse.quote(
+            f"{request.url.path}{'?' + request.url.query if request.url.query else ''}",
+            safe="",
+        )
+        return RedirectResponse(url=f"/login.html?next={destination}", status_code=302)
     if os.path.exists(DIST_INDEX):
         with open(DIST_INDEX, "r", encoding="utf-8") as f:
             return f.read()
     raise HTTPException(status_code=503, detail="Frontend build is not available")
 
 @app.get("/api/files/by-message/{message_id}")
-async def get_file_by_message_id(message_id: int):
+async def get_file_by_message_id(
+    message_id: int,
+    request: Request,
+    response: Response,
+    x_auth: str = Header(""),
+    share_token: str | None = None,
+):
+    response.headers["Cache-Control"] = "private, no-store"
     conn = connect_db()
-    c = conn.cursor()
-    c.execute(
-        """
-        SELECT file_id, message_id, name, size, mime_type, folder, caption,
-               channel_id, created_at, duration, is_favorite
-        FROM files WHERE message_id = ? AND channel_id = ? AND telegram_deleted = 0
-        """,
-        (message_id, CHANNEL_ID),
-    )
-    row = c.fetchone()
-    if not row:
+    try:
+        c = conn.cursor()
+        c.execute(
+            """
+            SELECT file_id, message_id, name, size, mime_type, folder, caption,
+                   channel_id, created_at, duration, is_favorite, owner_user_id, share_token
+            FROM files WHERE message_id = ? AND channel_id = ? AND telegram_deleted = 0
+            """,
+            (message_id, CHANNEL_ID),
+        )
+        row = c.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="File not found")
+        authorize_file_access(request, dict(row), x_auth, share_token)
+        file_data = serialize_file_row(row)
+        folder = file_data.get("folder", "/")
+        if share_token:
+            siblings = [file_data]
+        else:
+            access = get_drive_access(request, x_auth)
+            owner_sql = "" if access["admin"] else " AND owner_user_id = ?"
+            params = (folder, CHANNEL_ID) if access["admin"] else (
+                folder, CHANNEL_ID, access["owner_user_id"]
+            )
+            c.execute(
+                """
+                SELECT file_id, message_id, name, size, mime_type, folder, created_at, duration
+                FROM files WHERE folder = ? AND channel_id = ? AND telegram_deleted = 0
+                """ + owner_sql + " ORDER BY id ASC",
+                params,
+            )
+            siblings = [serialize_file_row(r) for r in c.fetchall()]
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="File not found")
-    file_data = serialize_file_row(row)
-    folder = file_data.get("folder", "/")
-    c.execute(
-        """
-        SELECT file_id, message_id, name, size, mime_type, folder, created_at, duration
-        FROM files WHERE folder = ? AND channel_id = ? AND telegram_deleted = 0
-        ORDER BY id ASC
-        """,
-        (folder, CHANNEL_ID),
-    )
-    siblings = [serialize_file_row(r) for r in c.fetchall()]
-    conn.close()
     file_data["siblings"] = siblings
     return file_data
 
 @app.api_route("/watch/{message_id:int}", methods=["GET", "HEAD"], response_class=HTMLResponse)
-async def serve_watch_page(message_id: int):
-    return await serve_ui()
+async def serve_watch_page(message_id: int, request: Request):
+    token = request.query_params.get("share_token")
+    if token:
+        conn = connect_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT 1 FROM files WHERE message_id = ? AND share_token = ? "
+                "AND channel_id = ? AND telegram_deleted = 0",
+                (message_id, token, CHANNEL_ID),
+            )
+            valid = cursor.fetchone() is not None
+        finally:
+            conn.close()
+        if not valid:
+            raise HTTPException(status_code=404, detail="Shared file not found.")
+        if not os.path.isfile(DIST_INDEX):
+            raise HTTPException(status_code=503, detail="Frontend build is not available.")
+        return FileResponse(DIST_INDEX)
+    return await serve_ui(request)
 
 @app.api_route("/share/{token}", methods=["GET", "HEAD"])
 async def redirect_shared_folder(token: str):
@@ -4387,7 +4660,9 @@ async def redirect_shared_file(token: str):
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="File not found")
-    return RedirectResponse(url=f"/watch/{row['message_id']}")
+    return RedirectResponse(
+        url=f"/watch/{row['message_id']}?share_token={urllib.parse.quote(token, safe='')}"
+    )
 
 if __name__ == "__main__":
     import uvicorn

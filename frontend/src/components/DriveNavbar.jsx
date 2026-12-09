@@ -1,17 +1,61 @@
 import React, { useState } from 'react';
-import { Key, Search, X } from 'lucide-react';
+import { Key, LogOut, Search, X } from 'lucide-react';
 import { getAdminKey, setAdminKey } from '../utils';
 
-export default function DriveNavbar({ searchQuery, setSearchQuery, missingCount = 0 }) {
+export default function DriveNavbar({ searchQuery, setSearchQuery, missingCount = 0, user }) {
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [adminPassword, setAdminPassword] = useState(getAdminKey());
   const [hasAuth, setHasAuth] = useState(!!getAdminKey());
+  const [saving, setSaving] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [logoutError, setLogoutError] = useState('');
+  const [loggingOut, setLoggingOut] = useState(false);
 
-  const savePassword = () => {
-    setAdminKey(adminPassword);
-    setHasAuth(!!adminPassword);
-    setShowAuthModal(false);
-    window.location.reload();
+  const logout = async () => {
+    setLoggingOut(true);
+    setLogoutError('');
+    try {
+      const adminResponse = await fetch('/api/auth/admin-session/logout', { method: 'POST' });
+      if (!adminResponse.ok) throw new Error('Unable to revoke the administrator browser session.');
+      const response = await fetch('/api/auth/logout', { method: 'POST' });
+      if (!response.ok) throw new Error('Unable to revoke this account session.');
+      setAdminKey('');
+      window.location.assign('/login.html');
+    } catch (error) {
+      setLogoutError(error.message || 'Unable to sign out.');
+    } finally {
+      setLoggingOut(false);
+    }
+  };
+
+  const savePassword = async () => {
+    setSaving(true);
+    setAuthError('');
+    try {
+      if (adminPassword) {
+        const response = await fetch('/api/auth/admin-session', {
+          method: 'POST',
+          headers: { 'x-auth': adminPassword },
+        });
+        const result = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(result?.detail || `Unable to authenticate administrator (HTTP ${response.status}).`);
+        }
+        setAdminKey(adminPassword);
+        setHasAuth(true);
+      } else {
+        const response = await fetch('/api/auth/admin-session/logout', { method: 'POST' });
+        if (!response.ok) throw new Error('Unable to revoke the administrator browser session.');
+        setAdminKey('');
+        setHasAuth(false);
+      }
+      setShowAuthModal(false);
+      window.location.reload();
+    } catch (error) {
+      setAuthError(error.message || 'Unable to authenticate administrator.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -48,8 +92,21 @@ export default function DriveNavbar({ searchQuery, setSearchQuery, missingCount 
           >
             <Key className="h-4 w-4" />
           </button>
+          {user && (
+            <button
+              type="button"
+              onClick={logout}
+              disabled={loggingOut}
+              title={`Sign out ${user.username}`}
+              className="shrink-0 rounded-xl border border-white/10 p-2 text-slate-400 hover:text-white disabled:opacity-50"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </header>
+
+      {logoutError && <p role="alert" className="fixed right-4 top-20 z-50 rounded-xl border border-rose-300/20 bg-[#111726] p-3 text-sm text-rose-200">{logoutError}</p>}
 
       {showAuthModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
@@ -70,9 +127,10 @@ export default function DriveNavbar({ searchQuery, setSearchQuery, missingCount 
               placeholder="Enter admin password"
               className="mb-5 w-full rounded-xl border border-white/15 bg-slate-950 px-4 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
             />
+            {authError && <p role="alert" className="mb-4 text-sm text-rose-200">{authError}</p>}
             <div className="flex justify-end gap-2">
               <button onClick={() => setShowAuthModal(false)} className="rounded-xl px-4 py-2 text-xs text-slate-400 hover:text-white">Cancel</button>
-              <button onClick={savePassword} className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400">Save</button>
+              <button onClick={savePassword} disabled={saving} className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50">{saving ? 'Checking…' : 'Save'}</button>
             </div>
           </section>
         </div>

@@ -6,6 +6,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
@@ -15,28 +17,33 @@ from database import connect_db
 AUTH_COOKIE_NAME = "darzdrive_session"
 AUTH_COOKIE_SECURE = os.getenv("AUTH_COOKIE_SECURE", "true").lower() != "false"
 SESSION_DURATION = timedelta(days=14)
+GUEST_SESSION_DURATION = timedelta(hours=12)
 MAX_IDENTIFIER_ATTEMPTS = 5
 MAX_IP_ATTEMPTS = 30
 _DUMMY_PASSWORD_HASH = None
+_PASSWORD_HASHER = PasswordHasher(
+    time_cost=3,
+    memory_cost=65536,
+    parallelism=2,
+    hash_len=32,
+    salt_len=16,
+    type=Type.ID,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["authentication"])
 
 
 def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    derived = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=2**14,
-        r=8,
-        p=1,
-        dklen=64,
-        maxmem=64 * 1024 * 1024,
-    )
-    return f"scrypt$16384$8$1${salt.hex()}${derived.hex()}"
+    return _PASSWORD_HASHER.hash(password)
 
 
 def verify_password(password: str, encoded_hash: str) -> bool:
+    if encoded_hash.startswith("$argon2id$"):
+        try:
+            return _PASSWORD_HASHER.verify(encoded_hash, password)
+        except (InvalidHashError, VerificationError, VerifyMismatchError):
+            return False
+
     try:
         algorithm, n, r, p, salt_hex, digest_hex = encoded_hash.split("$")
         if algorithm != "scrypt":
@@ -51,7 +58,7 @@ def verify_password(password: str, encoded_hash: str) -> bool:
             maxmem=64 * 1024 * 1024,
         )
         return hmac.compare_digest(derived.hex(), digest_hex)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return False
 
 
@@ -74,9 +81,16 @@ def _request_hash(value: str) -> str:
 def _check_same_origin(request: Request) -> None:
     origin = request.headers.get("origin")
     if not origin:
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(status_code=403, detail="Cross-origin request rejected.")
         return
-    expected_host = urlsplit(str(request.base_url)).netloc
-    if urlsplit(origin).netloc != expected_host:
+    origin_parts = urlsplit(origin)
+    expected = urlsplit(str(request.base_url))
+    if (
+        origin_parts.scheme not in {"http", "https"}
+        or origin_parts.scheme != expected.scheme
+        or origin_parts.netloc != expected.netloc
+    ):
         raise HTTPException(status_code=403, detail="Cross-origin request rejected.")
 
 
@@ -100,7 +114,7 @@ def _validate_registration(payload) -> dict:
 
     username = payload.get("username")
     email = payload.get("email")
-    phone = payload.get("phone") or None
+    phone = payload.get("phone")
     password = payload.get("password")
     confirmation = payload.get("confirm_password")
 
@@ -117,9 +131,10 @@ def _validate_registration(payload) -> dict:
         or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
     ):
         raise HTTPException(status_code=400, detail="Enter a valid email address.")
-    if phone is not None and (
+    if (
         not isinstance(phone, str)
         or not re.fullmatch(r"\+?[0-9() .-]{7,24}", phone)
+        or not any(character.isdigit() for character in phone)
     ):
         raise HTTPException(status_code=400, detail="Enter a valid phone number.")
     if not isinstance(password, str) or len(password) < 12 or len(password) > 256:
@@ -132,7 +147,7 @@ def _validate_registration(payload) -> dict:
     return {
         "username": username,
         "email": email.strip().lower(),
-        "phone": phone.strip() if phone else None,
+        "phone": phone.strip(),
         "password_hash": hash_password(password),
     }
 
@@ -181,7 +196,7 @@ def _create_user(cursor, user_data: dict):
             raise
 
         cursor.execute(
-            "SELECT account_id, username, email, phone, role, status, "
+            "SELECT id, account_id, username, email, phone, role, status, "
             "email_verified, phone_verified, created_at FROM users WHERE account_id = ?",
             (account_id,),
         )
@@ -224,8 +239,14 @@ def _login_is_limited(cursor, identifier: str, ip_address: str) -> bool:
 
 
 def _issue_session(cursor, user_id: int, request: Request) -> str:
+    return _issue_session_for_duration(cursor, user_id, request, SESSION_DURATION)
+
+
+def _issue_session_for_duration(
+    cursor, user_id: int, request: Request, duration: timedelta
+) -> str:
     token = secrets.token_urlsafe(32)
-    expires_at = _utc_timestamp(datetime.now(timezone.utc) + SESSION_DURATION)
+    expires_at = _utc_timestamp(datetime.now(timezone.utc) + duration)
     client_ip = request.client.host if request.client else ""
     cursor.execute(
         """
@@ -243,11 +264,15 @@ def _issue_session(cursor, user_id: int, request: Request) -> str:
     return token
 
 
-def _set_session_cookie(response: Response, token: str) -> None:
+def _set_session_cookie(
+    response: Response,
+    token: str,
+    duration: timedelta = SESSION_DURATION,
+) -> None:
     response.set_cookie(
         AUTH_COOKIE_NAME,
         token,
-        max_age=int(SESSION_DURATION.total_seconds()),
+        max_age=int(duration.total_seconds()),
         httponly=True,
         secure=AUTH_COOKIE_SECURE,
         samesite="strict",
@@ -255,7 +280,7 @@ def _set_session_cookie(response: Response, token: str) -> None:
     )
 
 
-def get_current_user(request: Request) -> dict:
+def get_authenticated_user_context(request: Request) -> dict:
     token = request.cookies.get(AUTH_COOKIE_NAME)
     if not token:
         raise HTTPException(status_code=401, detail="Authentication required.")
@@ -266,8 +291,9 @@ def get_current_user(request: Request) -> dict:
             """
             SELECT u.account_id, u.username, u.email, u.phone, u.role, u.status,
                    u.email_verified, u.phone_verified, u.created_at, u.id AS internal_id,
-                   s.id AS session_id
+                   s.id AS session_id, g.expires_at AS guest_expires_at
             FROM sessions s JOIN users u ON u.id = s.user_id
+            LEFT JOIN guest_accounts g ON g.user_id = u.id
             WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
             """,
             (hash_session_token(token), _utc_timestamp(datetime.now(timezone.utc))),
@@ -275,6 +301,16 @@ def get_current_user(request: Request) -> dict:
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=401, detail="Session is invalid or expired.")
+        if row["role"] == "guest" and (
+            not row["guest_expires_at"]
+            or row["guest_expires_at"] <= _utc_timestamp(datetime.now(timezone.utc))
+        ):
+            cursor.execute(
+                "UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (row["session_id"],),
+            )
+            conn.commit()
+            raise HTTPException(status_code=401, detail="Guest session has expired.")
         if row["status"] != "active":
             cursor.execute(
                 "UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -287,25 +323,42 @@ def get_current_user(request: Request) -> dict:
             (row["session_id"],),
         )
         conn.commit()
-        return _public_user(row)
+        return {**_public_user(row), "_internal_id": row["internal_id"]}
     finally:
         conn.close()
+
+
+def get_current_user(request: Request) -> dict:
+    return _public_user(get_authenticated_user_context(request))
+
+
+async def _read_json_object(request: Request) -> dict:
+    try:
+        payload = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Expected a JSON object.") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object.")
+    return payload
 
 
 @router.post("/register")
 async def register(request: Request):
     _check_same_origin(request)
-    payload = await request.json()
+    payload = await _read_json_object(request)
     user_data = _validate_registration(payload)
     conn = connect_db()
     try:
         cursor = conn.cursor()
         row = _create_user(cursor, user_data)
+        token = _issue_session(cursor, row["id"], request)
         conn.commit()
-        return JSONResponse(
+        response = JSONResponse(
             {"user": _public_user(row)},
             headers={"Cache-Control": "no-store"},
         )
+        _set_session_cookie(response, token)
+        return response
     except HTTPException:
         conn.rollback()
         raise
@@ -320,9 +373,7 @@ async def register(request: Request):
 async def login(request: Request):
     global _DUMMY_PASSWORD_HASH
     _check_same_origin(request)
-    payload = await request.json()
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Expected a JSON object.")
+    payload = await _read_json_object(request)
     identifier = payload.get("identifier")
     password = payload.get("password")
     if (
@@ -350,9 +401,11 @@ async def login(request: Request):
             SELECT id, account_id, username, email, phone, password_hash, role, status,
                    email_verified, phone_verified, created_at
             FROM users
-            WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE
+            WHERE username = ? COLLATE NOCASE
+               OR email = ? COLLATE NOCASE
+               OR account_id = ?
             """,
-            (normalized_identifier, normalized_identifier),
+            (normalized_identifier, normalized_identifier, normalized_identifier),
         )
         row = cursor.fetchone()
         if _DUMMY_PASSWORD_HASH is None:
@@ -365,6 +418,13 @@ async def login(request: Request):
             conn.commit()
             raise HTTPException(status_code=401, detail="Invalid account identifier or password.")
 
+        if row["password_hash"].startswith("scrypt$") or _PASSWORD_HASHER.check_needs_rehash(
+            row["password_hash"]
+        ):
+            cursor.execute(
+                "UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (hash_password(password), row["id"]),
+            )
         cursor.execute(
             "DELETE FROM auth_login_attempts WHERE identifier_hash = ?",
             (_request_hash(normalized_identifier.lower()),),
@@ -379,6 +439,76 @@ async def login(request: Request):
         return response
     finally:
         conn.close()
+
+
+@router.post("/guest")
+async def create_guest_session(request: Request):
+    _check_same_origin(request)
+    conn = connect_db()
+    try:
+        cursor = conn.cursor()
+        for _ in range(10):
+            suffix = secrets.token_hex(8)
+            user_data = {
+                "username": f"guest_{suffix}",
+                "email": f"guest_{suffix}@guest.invalid",
+                "phone": None,
+                "password_hash": hash_password(secrets.token_urlsafe(32)),
+            }
+            try:
+                row = _create_user(cursor, user_data)
+                break
+            except HTTPException as error:
+                if error.status_code != 409:
+                    raise
+        else:
+            raise RuntimeError("Unable to allocate a unique guest account.")
+
+        cursor.execute("UPDATE users SET role = 'guest' WHERE id = ?", (row["id"],))
+        expires_at = _utc_timestamp(datetime.now(timezone.utc) + GUEST_SESSION_DURATION)
+        cursor.execute(
+            "INSERT INTO guest_accounts (user_id, expires_at) VALUES (?, ?)",
+            (row["id"], expires_at),
+        )
+        token = _issue_session_for_duration(
+            cursor, row["id"], request, GUEST_SESSION_DURATION
+        )
+        conn.commit()
+        row = dict(row)
+        row["role"] = "guest"
+        response = JSONResponse(
+            {"user": _public_user(row), "expires_at": expires_at},
+            headers={"Cache-Control": "no-store"},
+        )
+        _set_session_cookie(response, token, GUEST_SESSION_DURATION)
+        return response
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.post("/password-reset")
+async def request_password_reset(request: Request):
+    _check_same_origin(request)
+    payload = await _read_json_object(request)
+    identifier = payload.get("identifier")
+    if not isinstance(identifier, str) or not identifier.strip() or len(identifier) > 254:
+        raise HTTPException(status_code=400, detail="Provide a username, email, or account ID.")
+    return JSONResponse(
+        {
+            "status": "unavailable",
+            "message": (
+                "Password recovery delivery is not configured. For account recovery, "
+                "contact the DarzDrive administrator. No reset link was sent."
+            ),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/logout")

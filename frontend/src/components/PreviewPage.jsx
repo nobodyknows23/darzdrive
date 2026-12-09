@@ -5,10 +5,12 @@ import { formatBytes, getFileTypeInfo } from '../utils';
 export default function PreviewPage({ messageId }) {
   const [file, setFile] = useState(null);
   const [error, setError] = useState('');
+  const shareToken = new URLSearchParams(window.location.search).get('share_token');
+  const shareQuery = shareToken ? `?share_token=${encodeURIComponent(shareToken)}` : '';
 
   useEffect(() => {
     let active = true;
-    fetch(`/api/files/by-message/${encodeURIComponent(messageId)}`)
+    fetch(`/api/files/by-message/${encodeURIComponent(messageId)}${shareQuery}`)
       .then(async (response) => {
         if (!response.ok) throw new Error('File not found in your configured channel.');
         return response.json();
@@ -16,7 +18,7 @@ export default function PreviewPage({ messageId }) {
       .then((result) => { if (active) setFile(result); })
       .catch((err) => { if (active) setError(err.message); });
     return () => { active = false; };
-  }, [messageId]);
+  }, [messageId, shareQuery]);
 
   if (error) {
     return (
@@ -34,8 +36,8 @@ export default function PreviewPage({ messageId }) {
   if (!file) return <div className="flex min-h-screen items-center justify-center bg-[#080c14] text-slate-400">Loading preview…</div>;
 
   const type = getFileTypeInfo(file.mime_type, file.name);
-  const streamUrl = `/stream/${file.message_id}`;
-  const downloadUrl = `/stream/${file.message_id}/${encodeURIComponent(file.name)}?dl=1`;
+  const streamUrl = `/stream/${file.message_id}${shareQuery}`;
+  const downloadUrl = `/stream/${file.message_id}/${encodeURIComponent(file.name)}?dl=1${shareToken ? `&share_token=${encodeURIComponent(shareToken)}` : ''}`;
   const backUrl = `/?folder=${encodeURIComponent(file.folder || '/')}`;
   const videos = (file.siblings || []).filter((item) => getFileTypeInfo(item.mime_type, item.name).isVideo);
 
