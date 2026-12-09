@@ -394,9 +394,9 @@ function LoadingGrid() {
   );
 }
 
-export default function CloudDashboard({ searchQuery, setSearchQuery }) {
+export default function CloudDashboard({ searchQuery, setSearchQuery, initialSection = 'dashboard' }) {
   const [data, setData] = useState({ files: [], folders: ['/'], stats: {}, category_stats: [] });
-  const [section, setSection] = useState('dashboard');
+  const [section, setSection] = useState(initialSection);
   const [folder, setFolder] = useState(
     new URLSearchParams(window.location.search).get('folder') || 'all',
   );

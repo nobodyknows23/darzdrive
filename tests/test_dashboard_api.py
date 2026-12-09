@@ -20,6 +20,14 @@ def open_test_database():
 
 
 class DashboardApiTests(unittest.TestCase):
+    PAGE_NAMES = (
+        "login", "signup", "forgot-password", "dashboard", "files", "photos",
+        "videos", "documents", "audio", "shared", "favorites", "recycle-bin",
+        "recent", "profile", "settings", "activity", "notifications", "vault",
+        "admin", "admin-login", "admin-users", "admin-files", "admin-analytics",
+        "admin-settings", "admin-logs", "others", "404",
+    )
+
     @classmethod
     def setUpClass(cls):
         cls.anchor = open_test_database()
@@ -165,6 +173,22 @@ class DashboardApiTests(unittest.TestCase):
             self.main.CHANNEL_ID = original_channel_id
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["detail"], "CHANNEL_ID is not configured.")
+
+    def test_platform_pages_are_served_as_built_html(self):
+        async def run():
+            return await asyncio.gather(
+                *(self.client.get(f"/{page}.html") for page in self.PAGE_NAMES)
+            )
+
+        responses = asyncio.run(run())
+        self.assertTrue(all(response.status_code == 200 for response in responses))
+        self.assertTrue(all("<div id=\"root\"></div>" in response.text for response in responses))
+        self.assertTrue(all("/assets/main-" in response.text for response in responses))
+
+    def test_unknown_html_page_uses_real_not_found_page(self):
+        response = asyncio.run(self.client.get("/not-a-page.html"))
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("<div id=\"root\"></div>", response.text)
 
 
 if __name__ == "__main__":

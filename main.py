@@ -4270,6 +4270,51 @@ async def stream_telegram_media(
     )
 
 DIST_INDEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist", "index.html")
+PLATFORM_PAGE_NAMES = {
+    "login",
+    "signup",
+    "forgot-password",
+    "dashboard",
+    "files",
+    "photos",
+    "videos",
+    "documents",
+    "audio",
+    "shared",
+    "favorites",
+    "recycle-bin",
+    "recent",
+    "profile",
+    "settings",
+    "activity",
+    "notifications",
+    "vault",
+    "admin",
+    "admin-login",
+    "admin-users",
+    "admin-files",
+    "admin-analytics",
+    "admin-settings",
+    "admin-logs",
+    "others",
+    "404",
+}
+
+
+@app.get("/{page_name}.html", response_class=HTMLResponse)
+async def serve_platform_page(page_name: str):
+    if page_name not in PLATFORM_PAGE_NAMES:
+        not_found_page = os.path.join(os.path.dirname(DIST_INDEX), "404.html")
+        if os.path.isfile(not_found_page):
+            return FileResponse(not_found_page, status_code=404)
+        raise HTTPException(status_code=404, detail="Page not found.")
+    page_path = os.path.join(os.path.dirname(DIST_INDEX), f"{page_name}.html")
+    if not os.path.isfile(page_path):
+        raise HTTPException(
+            status_code=503,
+            detail="Frontend page build is not available. Rebuild the frontend.",
+        )
+    return FileResponse(page_path)
 
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def serve_ui():
